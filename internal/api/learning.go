@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdobrica/SecondContext/internal/canonicaljson"
@@ -209,12 +210,22 @@ func (s *Server) enqueueLearning(r *http.Request, request createResponseRequest,
 	return result
 }
 
+const learningMaxConcurrency = 4
+
 // RunLearning is the restart-safe background consumer. Production owns its
 // lifecycle; tests may call processLearningCapture directly without goroutines.
 func (s *Server) RunLearning(ctx context.Context) {
 	if s.dbPool == nil {
 		return
 	}
+	workers := learningMaxConcurrency
+	if s.subjectLockSlots != nil && cap(s.subjectLockSlots) > 0 && cap(s.subjectLockSlots) < workers {
+		workers = cap(s.subjectLockSlots)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -225,19 +236,46 @@ func (s *Server) RunLearning(ctx context.Context) {
 		}
 		ids, err := s.pendingLearning(ctx)
 		if err != nil {
-			s.logger.Warn("learning queue unavailable")
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				s.logger.Warn("learning queue unavailable")
+			}
 			continue
 		}
+		var wg sync.WaitGroup
 		for _, id := range ids {
 			if ctx.Err() != nil {
-				return
+				break
 			}
-			work, cancel := context.WithTimeout(ctx, 90*time.Second)
-			if err := s.processLearningCapture(work, id); err != nil {
-				s.logger.Warn("learning capture failed", "capture_id", id)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break
 			}
-			cancel()
+			if ctx.Err() != nil {
+				<-sem
+				break
+			}
+			wg.Add(1)
+			go func(captureID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				s.runLearningCaptureSafe(ctx, captureID)
+			}(id)
 		}
+		wg.Wait()
+	}
+}
+
+func (s *Server) runLearningCaptureSafe(ctx context.Context, id string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.logger.Error("learning capture panicked", "capture_id", id)
+		}
+	}()
+	work, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := s.processLearningCapture(work, id); err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		s.logger.Warn("learning capture failed", "capture_id", id)
 	}
 }
 
@@ -249,10 +287,14 @@ func (s *Server) pendingLearning(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.dbPool.Query(ctx, `SELECT c.id::text FROM learning_captures c JOIN learning_settings l ON l.user_id=c.user_id
+	rows, err := s.dbPool.Query(ctx, `SELECT id FROM (
+  SELECT c.id::text AS id, c.observed_at,
+   ROW_NUMBER() OVER (PARTITION BY c.user_id ORDER BY c.observed_at, c.id) AS user_rank
+  FROM learning_captures c JOIN learning_settings l ON l.user_id=c.user_id
   LEFT JOIN conversation_turns t ON t.user_id=c.user_id AND t.session_id=c.session_id AND t.turn_id=c.turn_id
   WHERE l.enabled AND c.status IN ('pending','failed') AND c.attempts<3 AND c.retry_at<=now()
-   AND (c.turn_id IS NULL OR t.state='accepted') ORDER BY c.observed_at LIMIT 32`)
+   AND (c.turn_id IS NULL OR t.state='accepted')
+ ) ranked ORDER BY user_rank, observed_at, id LIMIT 32`)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +331,14 @@ func loadLearningCapture(ctx context.Context, conn *pgx.Conn, id string) (learni
 }
 
 func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr error) {
-	conn, err := pgx.ConnectConfig(ctx, s.dbPool.Config().ConnConfig.Copy())
+	releaseSlot, err := s.acquireSubjectLockSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseSlot()
+	dialCtx, dialCancel := context.WithTimeout(ctx, subjectLockDialTimeout)
+	conn, err := pgx.ConnectConfig(dialCtx, s.dbPool.Config().ConnConfig.Copy())
+	dialCancel()
 	if err != nil {
 		return err
 	}
@@ -314,8 +363,9 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	}
 	// Errors are safe codes only; provider output and source text never enter logs
 	// or error status. Conditional update cannot revive a paused/forgotten capture.
+	// Shutdown cancellation must not burn the retry budget.
 	defer func() {
-		if workErr == nil {
+		if workErr == nil || errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		failureCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

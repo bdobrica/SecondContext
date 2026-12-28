@@ -36,11 +36,17 @@ func main() {
 	defer db.Close(dbPool)
 
 	handler := api.NewServer(cfg, logger, dbPool)
-	go handler.RunLearning(ctx)
+	learningCtx, cancelLearning := context.WithCancel(context.Background())
+	learningDone := make(chan struct{})
+	go func() {
+		defer close(learningDone)
+		handler.RunLearning(learningCtx)
+	}()
 	httpServer := &http.Server{
 		Addr:              cfg.HTTP.Addr,
 		Handler:           handler.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	serverErrors := make(chan error, 1)
@@ -49,11 +55,13 @@ func main() {
 		serverErrors <- httpServer.ListenAndServe()
 	}()
 
+	exitCode := 0
 	select {
 	case err := <-serverErrors:
+		cancelLearning()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http server stopped", "error", err)
-			os.Exit(1)
+			exitCode = 1
 		}
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
@@ -62,8 +70,22 @@ func main() {
 		logger.Info("shutting down")
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			logger.Error("shutdown server", "error", err)
-			os.Exit(1)
+			exitCode = 1
 		}
+		cancelLearning()
+		select {
+		case <-learningDone:
+		case <-shutdownCtx.Done():
+			logger.Warn("learning worker did not stop before shutdown timeout")
+		}
+	}
+	if exitCode != 0 {
+		select {
+		case <-learningDone:
+		case <-time.After(2 * time.Second):
+		}
+		db.Close(dbPool)
+		os.Exit(exitCode)
 	}
 
 	logger.Info("service stopped")
