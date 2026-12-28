@@ -70,7 +70,12 @@ def install_notes(app, settings, owner_dependency, database_dependency):
             )
             return {"purpose": purpose, "source_id": str(source.id), "status": job.status}
         parsed = (
-            parse_binary(data, selected, settings)
+            parse_binary(
+                data,
+                selected,
+                settings,
+                acquire_timeout=min(5.0, settings.parser_timeout_seconds),
+            )
             if binary
             else parse_text(normalized, selected, settings)
         )

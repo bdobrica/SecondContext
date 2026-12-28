@@ -97,11 +97,73 @@ def _pdf(data: bytes, settings: Settings) -> ParsedDocument:
         )
 
 
+def _looks_like_xml(content: bytes) -> bool:
+    sample = content[:64]
+    if sample.startswith(b"\xef\xbb\xbf"):
+        sample = sample[3:]
+    elif sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            decoded = content[:128].decode("utf-16", errors="ignore").lstrip()
+        except Exception:
+            return False
+        return decoded.startswith("<")
+    return sample.lstrip().startswith(b"<")
+
+
+def _resolve_opc_rel_target(rels_member: str, target: str) -> str | None:
+    if "\\" in target or target.startswith(".."):
+        raise ParseError("invalid_docx", "DOCX relationship contains an invalid target path")
+    if target.startswith("/"):
+        resolved = PurePosixPath(target.lstrip("/"))
+    else:
+        rels_path = PurePosixPath(rels_member)
+        if rels_path.parent.name == "_rels":
+            base = rels_path.parent.parent
+        else:
+            base = rels_path.parent
+        resolved = base / target
+    normalized_parts = []
+    for part in resolved.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not normalized_parts:
+                raise ParseError("invalid_docx", "DOCX relationship escapes package root")
+            normalized_parts.pop()
+            continue
+        normalized_parts.append(part)
+    return "/".join(normalized_parts) if normalized_parts else None
+
+
+def _preflight_xml_part(content: bytes, settings: Settings, nodes: int) -> tuple[int, list[tuple[str, dict[str, str]]]]:
+    depth = 0
+    records: list[tuple[str, dict[str, str]]] = []
+    for event, element in iterparse(BytesIO(content), events=("start", "end"), forbid_dtd=True):
+        if event == "start":
+            depth += 1
+            nodes += 1
+            if depth > settings.max_parse_depth or nodes > settings.max_document_objects:
+                raise ParseError("docx_resource_limit", "DOCX exceeds XML structure limits")
+            # Word grid spans can expand a few XML nodes into huge Python cell lists.
+            if element.tag in {qn("w:gridSpan"), qn("w:gridBefore"), qn("w:gridAfter")}:
+                value = element.get(qn("w:val"), "1")
+                if len(value) > 6 or not value.isdigit() or int(value) > settings.max_parse_nodes:
+                    raise ParseError("docx_resource_limit", "DOCX exceeds table grid limits")
+            local = element.tag.rsplit("}", 1)[-1]
+            if local in {"Default", "Override", "Relationship"}:
+                records.append((local, dict(element.attrib)))
+        else:
+            depth -= 1
+            element.clear()
+    return nodes, records
+
+
 def _preflight_docx(data: bytes, settings: Settings) -> None:
     """Check declared and actual expansion, CRCs and XML before python-docx loads it.
 
     No member is extracted to disk. Defused XML forbids DTD/entities/external references,
-    even in UTF-16 XML. All XML/relationship parts are checked, including unused parts.
+    even in UTF-16 XML. All XML/relationship parts and OPC-mapped XML targets are checked,
+    regardless of filename extension.
     """
     with ZipFile(BytesIO(data)) as archive:
         members = archive.infolist()
@@ -128,37 +190,61 @@ def _preflight_docx(data: bytes, settings: Settings) -> None:
             ):
                 raise ParseError("docx_resource_limit", "DOCX exceeds ZIP expansion limits")
         expanded, nodes = 0, 0
+        contents: dict[str, bytes] = {}
+        lower_lookup: dict[str, str] = {}
         for member in members:
             with archive.open(member) as stream:
                 content = stream.read(settings.max_decompressed_bytes - expanded + 1)
             expanded += len(content)
             if expanded > settings.max_decompressed_bytes:
                 raise ParseError("docx_resource_limit", "DOCX exceeds ZIP expansion limits")
-            if not member.filename.lower().endswith((".xml", ".rels")):
-                continue
-            depth = 0
-            for event, element in iterparse(
-                BytesIO(content), events=("start", "end"), forbid_dtd=True
-            ):
-                if event == "start":
-                    depth += 1
-                    nodes += 1
-                    if depth > settings.max_parse_depth or nodes > settings.max_document_objects:
-                        raise ParseError("docx_resource_limit", "DOCX exceeds XML structure limits")
-                    # Word grid spans can expand a few XML nodes into huge Python cell lists.
-                    if element.tag in {qn("w:gridSpan"), qn("w:gridBefore"), qn("w:gridAfter")}:
-                        value = element.get(qn("w:val"), "1")
-                        if (
-                            len(value) > 6
-                            or not value.isdigit()
-                            or int(value) > settings.max_parse_nodes
-                        ):
-                            raise ParseError(
-                                "docx_resource_limit", "DOCX exceeds table grid limits"
-                            )
-                else:
-                    depth -= 1
-                    element.clear()
+            contents[member.filename] = content
+            lower_lookup[member.filename.lower()] = member.filename
+
+        xml_extensions: set[str] = {"xml", "rels"}
+        xml_targets: set[str] = set()
+        checked: set[str] = set()
+
+        def inspect(member_name: str) -> None:
+            nonlocal nodes
+            if member_name in checked:
+                return
+            checked.add(member_name)
+            nodes, records = _preflight_xml_part(contents[member_name], settings, nodes)
+            for local, attrs in records:
+                if local == "Default":
+                    ext = attrs.get("Extension", "").strip().lstrip(".").lower()
+                    ctype = attrs.get("ContentType", "").lower()
+                    if ext and "xml" in ctype:
+                        xml_extensions.add(ext)
+                elif local == "Override":
+                    part = attrs.get("PartName", "").strip().lstrip("/")
+                    ctype = attrs.get("ContentType", "").lower()
+                    if part and "xml" in ctype:
+                        matched = lower_lookup.get(part.lower())
+                        if matched is not None:
+                            xml_targets.add(matched)
+                elif local == "Relationship":
+                    if attrs.get("TargetMode", "").strip().lower() == "external":
+                        continue
+                    target = attrs.get("Target", "").strip()
+                    if not target:
+                        continue
+                    resolved = _resolve_opc_rel_target(member_name, target)
+                    if resolved is None:
+                        continue
+                    matched = lower_lookup.get(resolved.lower())
+                    if matched is not None and _looks_like_xml(contents[matched]):
+                        xml_targets.add(matched)
+
+        inspect("[Content_Types].xml")
+        for name in names:
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            if ext in xml_extensions or name in xml_targets or _looks_like_xml(contents[name]):
+                inspect(name)
+        while pending := xml_targets - checked:
+            for name in sorted(pending):
+                inspect(name)
 
 
 def _properties(paragraph: Paragraph, settings: Settings):

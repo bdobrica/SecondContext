@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from typing import Any, Literal, Self
 from uuid import UUID
@@ -11,6 +12,8 @@ from knowledge_bootstrap.web_urls import CrawlConfig, normalize_url
 Format = Literal["html", "pdf", "docx", "markdown", "json", "yaml", "text"]
 TextFormat = Literal["auto", "markdown", "json", "yaml", "text"]
 UploadFormat = TextFormat | Literal["pdf", "docx"]
+RESERVED_SOURCE_METADATA_KEYS = frozenset({"index", "chunking", "chunks_current", "crawl"})
+MAX_SOURCE_METADATA_BYTES = 16_384
 
 
 class SourceCreate(BaseModel):
@@ -31,6 +34,24 @@ class SourceCreate(BaseModel):
         if not value.strip():
             raise ValueError("name must not be blank")
         return value.strip()
+
+    @field_validator("metadata_json")
+    @classmethod
+    def validate_metadata_json(cls, value: dict[str, Any]) -> dict[str, Any]:
+        reserved = RESERVED_SOURCE_METADATA_KEYS.intersection(value.keys())
+        if reserved:
+            raise ValueError("metadata_json cannot set reserved internal keys")
+        try:
+            encoded = json.dumps(value, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("metadata_json must contain valid JSON values") from None
+        if "\x00" in encoded:
+            raise ValueError("metadata_json must not contain NUL bytes")
+        if len(encoded.encode("utf-8")) > MAX_SOURCE_METADATA_BYTES:
+            raise ValueError(
+                f"metadata_json must not exceed {MAX_SOURCE_METADATA_BYTES} bytes"
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_origin(self) -> Self:

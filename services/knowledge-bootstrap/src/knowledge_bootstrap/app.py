@@ -61,8 +61,12 @@ from knowledge_bootstrap.ui import install_ui
 bearer = HTTPBearer(auto_error=False)
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
 class BodyLimit:
-    """Bound actual received bytes, including requests without Content-Length."""
+    """Bound actual received bytes without eagerly buffering the whole body upfront."""
 
     def __init__(self, app: ASGIApp, max_bytes: int):
         self.app = app
@@ -72,36 +76,53 @@ class BodyLimit:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body.extend(message.get("body", b""))
-            if len(body) > self.max_bytes:
-                response = JSONResponse(
-                    {
-                        "error": {
-                            "code": "request_too_large",
-                            "detail": "Request body exceeds limit",
-                        }
-                    },
-                    status_code=413,
-                )
-                await response(scope, receive, send)
-                return
-            if not message.get("more_body", False):
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"content-length":
+                try:
+                    declared = int(value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    break
+                if declared > self.max_bytes:
+                    await self._send_too_large(scope, receive, send)
+                    return
                 break
-        delivered = False
 
-        async def replay():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
-            return await receive()
+        received = 0
+        response_started = False
 
-        await self.app(scope, replay, send)
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if not response_started:
+                await self._send_too_large(scope, receive, send)
+
+    @staticmethod
+    async def _send_too_large(scope: Scope, receive: Receive, send: Send):
+        response = JSONResponse(
+            {
+                "error": {
+                    "code": "request_too_large",
+                    "detail": "Request body exceeds limit",
+                }
+            },
+            status_code=413,
+        )
+        await response(scope, receive, send)
 
 
 def session_for(request: Request) -> Iterator[Session]:
@@ -275,9 +296,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(ParseError)
     async def input_error(request: Request, exc: ParseError):
+        status = 422
+        if exc.code == "input_too_large":
+            status = 413
+        elif exc.code == "parser_busy":
+            status = 503
         return JSONResponse(
             {"error": {"code": exc.code, "detail": exc.detail}},
-            status_code=413 if exc.code == "input_too_large" else 422,
+            status_code=status,
         )
 
     @app.exception_handler(RequestValidationError)

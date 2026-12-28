@@ -5,12 +5,43 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from knowledge_bootstrap.config import Settings
 from knowledge_bootstrap.parsers import Block, ParsedDocument, ParseError, validate_document
+
+_PARSER_LOCK = threading.Lock()
+_PARSER_COND = threading.Condition(_PARSER_LOCK)
+_ACTIVE_PARSERS = 0
+
+
+@contextmanager
+def _parser_slot(limit: int, timeout: float | None = None):
+    global _ACTIVE_PARSERS
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _PARSER_COND:
+        while _ACTIVE_PARSERS >= limit:
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise ParseError(
+                        "parser_busy", "Too many concurrent document parses; retry shortly"
+                    )
+                _PARSER_COND.wait(timeout=wait)
+            else:
+                _PARSER_COND.wait()
+        _ACTIVE_PARSERS += 1
+    try:
+        yield
+    finally:
+        with _PARSER_COND:
+            _ACTIVE_PARSERS -= 1
+            _PARSER_COND.notify()
 
 MIME_TYPES = {
     "pdf": "application/pdf",
@@ -61,7 +92,9 @@ def select_upload_format(data: bytes, filename: str, mime: str | None, override:
     return actual or override
 
 
-def parse_binary(data: bytes, fmt: str, settings: Settings) -> ParsedDocument:
+def parse_binary(
+    data: bytes, fmt: str, settings: Settings, *, acquire_timeout: float | None = None
+) -> ParsedDocument:
     """No parser runs inside the API process. Timeout kills and reaps the child.
 
     Only parsing limits and temporary paths cross this boundary, never DB/auth settings.
@@ -77,55 +110,58 @@ def parse_binary(data: bytes, fmt: str, settings: Settings) -> ParsedDocument:
             "parser_unavailable", "Binary parsing requires Linux/POSIX resource limits"
         )
     limits = {field: getattr(settings, field) for field in LIMIT_FIELDS}
-    with TemporaryDirectory(prefix="knowledge-parse-") as directory:
-        original, result_path = Path(directory) / "input", Path(directory) / "result.json"
-        original.write_bytes(data)
-        try:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "knowledge_bootstrap.binary_worker",
-                    fmt,
-                    json.dumps(limits),
-                    str(original),
-                    str(result_path),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,  # Third-party messages may include submitted content.
-                env={
-                    "PATH": os.defpath,
-                    "LANG": "C.UTF-8",
-                    "PYTHONIOENCODING": "utf-8",
-                    "PYTHONHASHSEED": "0",
-                },
-                timeout=settings.parser_timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise ParseError("parser_timeout", "Document parser exceeded its time limit") from None
-        except OSError:
-            raise ParseError("parser_unavailable", "Document parser could not be started") from None
-        if result.returncode:
-            if result.returncode == -signal.SIGXCPU:
-                raise ParseError("parser_timeout", "Document parser exceeded its CPU limit")
-            raise ParseError("parser_resource_limit", "Document parser exceeded resource limits")
-        # Bound IPC too, including metadata and any error response.
-        try:
-            with result_path.open("rb") as output:
-                encoded = output.read(settings.max_normalized_bytes + 65_537)
-            payload = json.loads(encoded)
-        except (OSError, ValueError):
-            raise ParseError(
-                "parser_failed", "Document parser did not return a valid result"
-            ) from None
-        if len(encoded) > settings.max_normalized_bytes + 65_536:
-            raise ParseError("normalized_too_large", "Parser result exceeds the output byte limit")
-        if "error" in payload:
-            raise ParseError(**payload["error"])
-        payload["blocks"] = [Block(**block) for block in payload["blocks"]]
-        return validate_document(ParsedDocument(**payload), settings)
+    with _parser_slot(settings.max_concurrent_parsers, timeout=acquire_timeout):
+        with TemporaryDirectory(prefix="knowledge-parse-") as directory:
+            original, result_path = Path(directory) / "input", Path(directory) / "result.json"
+            original.write_bytes(data)
+            try:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "knowledge_bootstrap.binary_worker",
+                        fmt,
+                        json.dumps(limits),
+                        str(original),
+                        str(result_path),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,  # Third-party messages may include submitted content.
+                    env={
+                        "PATH": os.defpath,
+                        "LANG": "C.UTF-8",
+                        "PYTHONIOENCODING": "utf-8",
+                        "PYTHONHASHSEED": "0",
+                    },
+                    timeout=settings.parser_timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise ParseError("parser_timeout", "Document parser exceeded its time limit") from None
+            except OSError:
+                raise ParseError("parser_unavailable", "Document parser could not be started") from None
+            if result.returncode:
+                if result.returncode == -signal.SIGXCPU:
+                    raise ParseError("parser_timeout", "Document parser exceeded its CPU limit")
+                raise ParseError("parser_resource_limit", "Document parser exceeded resource limits")
+            # Bound IPC too, including metadata and any error response.
+            try:
+                with result_path.open("rb") as output:
+                    encoded = output.read(settings.max_normalized_bytes + 65_537)
+                payload = json.loads(encoded)
+            except (OSError, ValueError):
+                raise ParseError(
+                    "parser_failed", "Document parser did not return a valid result"
+                ) from None
+            if len(encoded) > settings.max_normalized_bytes + 65_536:
+                raise ParseError(
+                    "normalized_too_large", "Parser result exceeds the output byte limit"
+                )
+            if "error" in payload:
+                raise ParseError(**payload["error"])
+            payload["blocks"] = [Block(**block) for block in payload["blocks"]]
+            return validate_document(ParsedDocument(**payload), settings)
 
 
 def document_payload(document: ParsedDocument) -> dict:

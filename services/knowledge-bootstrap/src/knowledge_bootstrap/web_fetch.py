@@ -198,15 +198,18 @@ def fetch(
 ) -> FetchResult:
     current = normalize_url(requested_url)
     chain = []
-    request_deadline = min(deadline, time.monotonic() + settings.web_request_timeout_seconds)
     for hop in range(settings.web_max_redirects + 1):
         if current in chain:
             raise ParseError("redirect_loop", "Website redirect loop detected")
         if allowed is not None and not allowed(current):
             raise ParseError("crawl_scope_violation", "Redirect leaves the configured crawl scope")
         # Hooks apply to every redirect too, so robots and delays cannot be bypassed.
+        # Compute the per-request network deadline after robots.txt and Crawl-delay sleep
+        # so politeness delays do not consume the HTTP transfer timeout (overall crawl
+        # deadline still caps total elapsed time).
         if before_request is not None:
             before_request(current)
+        request_deadline = min(deadline, time.monotonic() + settings.web_request_timeout_seconds)
         parts = urlsplit(current)
         addresses = resolve_public(parts.hostname, request_deadline)
         connection = None

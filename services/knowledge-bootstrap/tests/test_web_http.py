@@ -122,3 +122,14 @@ def test_real_missing_robots_allows_seed(http_server, settings):
     )
     assert len(result.documents) == 1
     assert http_server == ["/robots.txt", "/normal"]
+
+
+def test_before_request_delay_does_not_consume_request_timeout(http_server, settings):
+    fast = settings.model_copy(update={"web_request_timeout_seconds": 0.1})
+    result = fetch(
+        "http://example.com/normal",
+        fast,
+        time.monotonic() + 3,
+        before_request=lambda _: time.sleep(0.15),
+    )
+    assert result.status == 200 and len(result.body) == 100

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     max_file_bytes: int = Field(default=8_388_608, ge=1, le=8_388_608)
     parser_timeout_seconds: float = Field(default=15, ge=0.1, le=120)
     parser_memory_bytes: int = Field(default=536_870_912, ge=67_108_864, le=2_147_483_648)
+    max_concurrent_parsers: int = Field(default=2, ge=1, le=16)
     max_pdf_pages: int = Field(default=500, ge=1, le=2000)
     min_pdf_text_chars: int = Field(default=20, ge=1, le=1000)
     max_pdf_stream_bytes: int = Field(default=8_388_608, ge=1, le=33_554_432)
