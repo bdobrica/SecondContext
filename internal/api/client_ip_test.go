@@ -113,3 +113,25 @@ func TestClientIPMiddlewareSharesResolvedAddress(t *testing.T) {
 
 	handler.ServeHTTP(httptest.NewRecorder(), request)
 }
+
+func TestClientIPResolverMultiHeaderForwardedFor(t *testing.T) {
+	resolver := newClientIPResolver([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+
+	// Proxy appended its own X-Forwarded-For header line after a client-spoofed line.
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "10.0.0.4:4000"
+	request.Header.Add(forwardedForHeader, "198.51.100.99")
+	request.Header.Add(forwardedForHeader, "203.0.113.10")
+	if got := resolver.resolve(request).String(); got != "203.0.113.10" {
+		t.Fatalf("multi-header resolve() = %q, want 203.0.113.10", got)
+	}
+
+	// Empty trailing/leading hop must be rejected back to socket peer.
+	emptyHop := httptest.NewRequest(http.MethodGet, "/", nil)
+	emptyHop.RemoteAddr = "10.0.0.4:4000"
+	emptyHop.Header.Add(forwardedForHeader, "203.0.113.10")
+	emptyHop.Header.Add(forwardedForHeader, "")
+	if got := resolver.resolve(emptyHop).String(); got != "10.0.0.4" {
+		t.Fatalf("empty-hop resolve() = %q, want 10.0.0.4", got)
+	}
+}

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
 )
 
 const (
@@ -39,7 +41,26 @@ func (s *Server) decodeJSONRequest(w http.ResponseWriter, r *http.Request, desti
 	return false
 }
 
+func validateJSONContentType(r *http.Request) *requestBodyError {
+	raw := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if raw == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return &requestBodyError{status: http.StatusUnsupportedMediaType, message: "Content-Type must be application/json", code: "unsupported_media_type"}
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if mediaType == "application/json" || (strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {
+		return nil
+	}
+	return &requestBodyError{status: http.StatusUnsupportedMediaType, message: "Content-Type must be application/json", code: "unsupported_media_type"}
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, destination any, disallowUnknownFields bool) error {
+	if err := validateJSONContentType(r); err != nil {
+		return err
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestBodyBytes)
 	decoder := json.NewDecoder(r.Body)
 	if disallowUnknownFields {

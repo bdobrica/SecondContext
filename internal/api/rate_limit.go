@@ -12,6 +12,7 @@ import (
 const (
 	rateLimitClientTTL         = 10 * time.Minute
 	rateLimitCleanupInterval   = 5 * time.Minute
+	rateLimitMaxClients        = 10000
 	rateLimitErrorType         = "rate_limit_error"
 	rateLimitExceededErrorCode = "rate_limit_exceeded"
 )
@@ -50,7 +51,13 @@ func (rl *requestRateLimiter) middleware(server *Server) func(http.Handler) http
 				return
 			}
 
-			allowed, retryAfter := rl.allow(clientRateLimitKey(r), time.Now())
+			now := time.Now()
+			allowed, retryAfter := rl.allowWithLimit(clientRateLimitKey(r), now, rl.limit)
+			if allowed {
+				if principal, ok := authenticatedPrincipal(r.Context()); ok && principal.ServicePrefix != "" {
+					allowed, retryAfter = rl.allowWithLimit("service:"+principal.ServicePrefix, now, rl.limit*4)
+				}
+			}
 			if !allowed {
 				w.Header().Set("Retry-After", strconv.FormatInt(int64(retryAfter.Round(time.Second)/time.Second), 10))
 				server.observeRejectedRequest(r, http.StatusTooManyRequests, time.Since(startedAt), rateLimitExceededErrorCode)
@@ -72,8 +79,15 @@ func (rl *requestRateLimiter) middleware(server *Server) func(http.Handler) http
 }
 
 func (rl *requestRateLimiter) allow(clientKey string, now time.Time) (bool, time.Duration) {
+	return rl.allowWithLimit(clientKey, now, rl.limit)
+}
+
+func (rl *requestRateLimiter) allowWithLimit(clientKey string, now time.Time, limit int) (bool, time.Duration) {
 	if strings.TrimSpace(clientKey) == "" {
 		clientKey = "unknown"
+	}
+	if limit <= 0 {
+		limit = rl.limit
 	}
 
 	rl.mu.Lock()
@@ -83,6 +97,9 @@ func (rl *requestRateLimiter) allow(clientKey string, now time.Time) (bool, time
 
 	client := rl.clients[clientKey]
 	if client == nil {
+		if len(rl.clients) >= rateLimitMaxClients {
+			rl.evictOldestClient(now)
+		}
 		client = &rateLimitClient{}
 		rl.clients[clientKey] = client
 	}
@@ -97,7 +114,7 @@ func (rl *requestRateLimiter) allow(clientKey string, now time.Time) (bool, time
 	client.requests = pruned
 	client.lastSeen = now
 
-	if len(client.requests) >= rl.limit {
+	if len(client.requests) >= limit {
 		retryAfter := client.requests[0].Add(rl.window).Sub(now)
 		if retryAfter < time.Second {
 			retryAfter = time.Second
@@ -107,6 +124,28 @@ func (rl *requestRateLimiter) allow(clientKey string, now time.Time) (bool, time
 
 	client.requests = append(client.requests, now)
 	return true, 0
+}
+
+func (rl *requestRateLimiter) evictOldestClient(now time.Time) {
+	for clientKey, client := range rl.clients {
+		if now.Sub(client.lastSeen) > rateLimitClientTTL {
+			delete(rl.clients, clientKey)
+		}
+	}
+	if len(rl.clients) < rateLimitMaxClients {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for clientKey, client := range rl.clients {
+		if oldestKey == "" || client.lastSeen.Before(oldestTime) {
+			oldestKey = clientKey
+			oldestTime = client.lastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(rl.clients, oldestKey)
+	}
 }
 
 func (rl *requestRateLimiter) cleanupStaleClients(now time.Time) {

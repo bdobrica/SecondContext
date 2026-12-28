@@ -34,7 +34,11 @@ func (resolver *clientIPResolver) resolve(r *http.Request) netip.Addr {
 		return peer
 	}
 
-	header := strings.TrimSpace(r.Header.Get(forwardedForHeader))
+	values := r.Header.Values(forwardedForHeader)
+	if len(values) == 0 {
+		return peer
+	}
+	header := strings.TrimSpace(strings.Join(values, ","))
 	if header == "" {
 		return peer
 	}
@@ -44,7 +48,11 @@ func (resolver *clientIPResolver) resolve(r *http.Request) netip.Addr {
 		if !resolver.isTrusted(peer) {
 			break
 		}
-		hop, err := netip.ParseAddr(strings.TrimSpace(parts[index]))
+		hopText := strings.TrimSpace(parts[index])
+		if hopText == "" {
+			return socketPeerAddress(r)
+		}
+		hop, err := netip.ParseAddr(hopText)
 		if err != nil || hop.Zone() != "" {
 			return socketPeerAddress(r)
 		}

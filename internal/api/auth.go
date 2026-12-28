@@ -2,17 +2,20 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/models"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -74,6 +77,14 @@ func (a *requestAuthenticator) middleware(server *Server) func(http.Handler) htt
 
 			token, errCode, message := bearerTokenFromRequest(r)
 			if strings.TrimSpace(token) == "" {
+				if server.rate != nil {
+					if allowed, retryAfter := server.rate.allow("auth-ip:"+resolvedClientIP(r), time.Now()); !allowed {
+						w.Header().Set("Retry-After", strconv.FormatInt(int64(retryAfter.Round(time.Second)/time.Second), 10))
+						server.observeRejectedRequest(r, http.StatusTooManyRequests, time.Since(startedAt), rateLimitExceededErrorCode)
+						server.writeAPIError(w, r, http.StatusTooManyRequests, fmt.Sprintf("request rate limit exceeded; retry in %s", retryAfter.Round(time.Second)), rateLimitErrorType, rateLimitExceededErrorCode, "")
+						return
+					}
+				}
 				a.writeAuthenticationChallenge(w)
 				server.observeRejectedRequest(r, http.StatusUnauthorized, time.Since(startedAt), errCode)
 				server.writeAPIError(w, r, http.StatusUnauthorized, message, authErrorType, errCode, "")
@@ -82,6 +93,14 @@ func (a *requestAuthenticator) middleware(server *Server) func(http.Handler) htt
 
 			principal, ok := a.authenticate(token)
 			if !ok || strings.TrimSpace(principal.Subject) == "" {
+				if server.rate != nil {
+					if allowed, retryAfter := server.rate.allow("auth-ip:"+resolvedClientIP(r), time.Now()); !allowed {
+						w.Header().Set("Retry-After", strconv.FormatInt(int64(retryAfter.Round(time.Second)/time.Second), 10))
+						server.observeRejectedRequest(r, http.StatusTooManyRequests, time.Since(startedAt), rateLimitExceededErrorCode)
+						server.writeAPIError(w, r, http.StatusTooManyRequests, fmt.Sprintf("request rate limit exceeded; retry in %s", retryAfter.Round(time.Second)), rateLimitErrorType, rateLimitExceededErrorCode, "")
+						return
+					}
+				}
 				a.writeAuthenticationChallenge(w)
 				server.observeRejectedRequest(r, http.StatusUnauthorized, time.Since(startedAt), invalidAuthTokenErrorCode)
 				server.writeAPIError(w, r, http.StatusUnauthorized, "invalid bearer token", authErrorType, invalidAuthTokenErrorCode, "")
@@ -95,11 +114,13 @@ func (a *requestAuthenticator) middleware(server *Server) func(http.Handler) htt
 				allowed := r.Method == http.MethodPost && (r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/context/capabilities" || r.URL.Path == "/v1/context/turns/finalize" || r.URL.Path == "/memory/ingest" || r.URL.Path == "/v1/subjects/purge" || r.URL.Path == "/v1/knowledge/upsert" || r.URL.Path == "/v1/knowledge/query" || r.URL.Path == "/v1/knowledge/delete" || r.URL.Path == "/v1/knowledge/capabilities")
 				allowed = allowed || learningServiceRoute(r.Method, r.URL.Path)
 				if !valid || !allowed || len(r.Header.Values("X-SecondContext-Subject")) != 1 {
+					server.observeRejectedRequest(r, http.StatusForbidden, time.Since(startedAt), "service_scope_denied")
 					server.writeAPIError(w, r, http.StatusForbidden, "service scope not permitted", authorizationErrorType, "service_scope_denied", "")
 					return
 				}
 				principal.Subject = subject
 			} else if r.Header.Get("X-SecondContext-Subject") != "" && r.Header.Get("X-SecondContext-Subject") != principal.Subject {
+				server.observeRejectedRequest(r, http.StatusForbidden, time.Since(startedAt), "service_scope_denied")
 				server.writeAPIError(w, r, http.StatusForbidden, "delegation not permitted", authorizationErrorType, "service_scope_denied", "")
 				return
 			}
@@ -116,14 +137,20 @@ func learningServiceRoute(method, path string) bool {
 		((method == http.MethodPatch || method == http.MethodDelete) && regexp.MustCompile(`^/memory/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString(path))
 }
 
+func constantTimeTokenEqual(supplied, expected string) bool {
+	a := sha256.Sum256([]byte(supplied))
+	b := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+}
+
 func (a *requestAuthenticator) authenticate(token string) (authPrincipal, bool) {
 	for _, candidate := range a.serviceTokens {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(candidate.Token)) == 1 && regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}:$`).MatchString(candidate.Subject) {
+		if constantTimeTokenEqual(token, candidate.Token) && regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}:$`).MatchString(candidate.Subject) {
 			return authPrincipal{Subject: candidate.Subject, ServicePrefix: candidate.Subject}, true
 		}
 	}
 	for _, candidate := range a.tokens {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(candidate.Token)) != 1 {
+		if !constantTimeTokenEqual(token, candidate.Token) {
 			continue
 		}
 
@@ -274,12 +301,45 @@ func (s *Server) actorUser(ctx context.Context) (models.User, bool, error) {
 }
 
 func (s *Server) ensureActorOwnsUserID(ctx context.Context, resourceUserID, message, code, param string) error {
+	if strings.TrimSpace(resourceUserID) == "" || s.dbPool == nil {
+		return nil
+	}
 	actor, ok, err := s.actorUser(ctx)
 	if err != nil {
 		return err
 	}
-	if !ok || strings.TrimSpace(resourceUserID) == "" {
-		return nil
+	if !ok {
+		if s.cfg.Auth.Enabled {
+			return &requestScopeError{
+				StatusCode: http.StatusUnauthorized,
+				Message:    "authentication required",
+				Type:       authErrorType,
+				Code:       authRequiredErrorCode,
+			}
+		}
+		devSubject := strings.TrimSpace(s.cfg.Dev.UserExternalID)
+		if devSubject == "" {
+			return &requestScopeError{
+				StatusCode: http.StatusNotFound,
+				Message:    message,
+				Type:       "invalid_request_error",
+				Code:       code,
+				Param:      param,
+			}
+		}
+		actor, err = db.NewUserRepository(s.dbPool).GetByExternalID(ctx, devSubject)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &requestScopeError{
+					StatusCode: http.StatusNotFound,
+					Message:    message,
+					Type:       "invalid_request_error",
+					Code:       code,
+					Param:      param,
+				}
+			}
+			return err
+		}
 	}
 	if actor.ID == strings.TrimSpace(resourceUserID) {
 		return nil

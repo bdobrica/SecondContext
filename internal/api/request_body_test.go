@@ -147,3 +147,27 @@ func assertRequestBodyError(t *testing.T, err error, status int, code string) {
 		t.Fatalf("error = status %d code %q, want status %d code %q", bodyError.status, bodyError.code, status, code)
 	}
 }
+
+func TestJSONContentTypeRejectsBrowserSimpleRequests(t *testing.T) {
+	for _, ct := range []string{"text/plain", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"value":"ok"}`))
+		req.Header.Set("Content-Type", ct)
+		var dst struct {
+			Value string `json:"value"`
+		}
+		err := decodeJSONBody(httptest.NewRecorder(), req, &dst, false)
+		assertRequestBodyError(t, err, http.StatusUnsupportedMediaType, "unsupported_media_type")
+	}
+	for _, ct := range []string{"", "application/json", "application/json; charset=utf-8", "application/problem+json"} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"value":"ok"}`))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		var dst struct {
+			Value string `json:"value"`
+		}
+		if err := decodeJSONBody(httptest.NewRecorder(), req, &dst, false); err != nil {
+			t.Fatalf("Content-Type %q rejected: %v", ct, err)
+		}
+	}
+}

@@ -246,3 +246,42 @@ func TestAuthenticatedUserSelectorsUseOneConflictPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthRateLimitsFailedAttemptsAndLogsForbidden(t *testing.T) {
+	var logs bytes.Buffer
+	server := NewServerWithClient(config.Config{
+		App:    config.AppConfig{Name: "salience-graph", Env: "test"},
+		Auth:   config.AuthConfig{Enabled: true, Tokens: []config.AuthTokenConfig{{Subject: "tenant-a", Token: "token-a"}}},
+		HTTP:   config.HTTPConfig{RateLimitRPM: 2},
+		OpenAI: config.OpenAIConfig{ChatModel: "gpt-4.1-mini"},
+	}, slog.New(slog.NewJSONHandler(&logs, nil)), nil, &fakeLLMClient{})
+
+	for attempt := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		req.RemoteAddr = "203.0.113.20:5000"
+		req.Header.Set(authorizationHeaderName, "Bearer wrong-token")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		want := http.StatusUnauthorized
+		if attempt == 2 {
+			want = http.StatusTooManyRequests
+		}
+		if rec.Code != want {
+			t.Fatalf("attempt %d: got %d want %d body=%s", attempt+1, rec.Code, want, rec.Body.String())
+		}
+	}
+
+	logs.Reset()
+	forbiddenReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	forbiddenReq.RemoteAddr = "203.0.113.21:5000"
+	forbiddenReq.Header.Set(authorizationHeaderName, "Bearer token-a")
+	forbiddenReq.Header.Set("X-SecondContext-Subject", "tenant-b")
+	forbiddenRec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(forbiddenRec, forbiddenReq)
+	if forbiddenRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", forbiddenRec.Code)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(`"service_scope_denied"`)) || !bytes.Contains(logs.Bytes(), []byte(`"status":403`)) {
+		t.Fatalf("expected 403 audit log, got %s", logs.String())
+	}
+}

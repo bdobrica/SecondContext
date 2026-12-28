@@ -89,6 +89,10 @@ func generationHash(raw json.RawMessage, user, endpoint string, h historySelecto
 	return historyHash(b)
 }
 func (s *Server) readHistoryJSON(w http.ResponseWriter, r *http.Request, limit int64) (json.RawMessage, bool) {
+	if err := validateJSONContentType(r); err != nil {
+		s.writeAPIError(w, r, err.status, err.message, "invalid_request_error", err.code, "")
+		return nil, false
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		s.historyError(w, r, 413, "request_too_large")
