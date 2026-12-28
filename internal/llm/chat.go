@@ -50,7 +50,14 @@ func (c *OpenAIClient) Chat(ctx context.Context, request ChatRequest, emit func(
 	if request.Stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
-	client := *c.httpClient
+	httpClient := c.httpClient
+	if request.Stream && c.streamClient != nil {
+		httpClient = c.streamClient
+	}
+	client := *httpClient
+	if request.Stream {
+		client.Timeout = 0
+	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {

@@ -168,3 +168,45 @@ func TestOpenAIClientRefusesRedirects(t *testing.T) {
 		t.Fatal("OpenAIClient followed a redirect with credentials")
 	}
 }
+
+func TestOpenAIClientChatStreamOutlivesRequestHeaderTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"id":"chatcmpl_stream","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}` + "\n\n",
+			`data: {"id":"chatcmpl_stream","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}` + "\n\n",
+			"data: [DONE]\n\n",
+		}
+		for _, chunk := range chunks {
+			_, _ = w.Write([]byte(chunk))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(config.OpenAIConfig{
+		BaseURL:        server.URL,
+		APIKey:         "test-key",
+		RequestTimeout: 80 * time.Millisecond,
+	})
+	emitted := 0
+	_, err := client.Chat(context.Background(), ChatRequest{
+		Model:  "gpt-4.1-mini",
+		Body:   map[string]json.RawMessage{"model": json.RawMessage(`"gpt-4.1-mini"`), "stream": json.RawMessage("true")},
+		Stream: true,
+	}, func(json.RawMessage) error {
+		emitted++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected active SSE stream exceeding RequestTimeout to succeed, got %v", err)
+	}
+	if emitted != 2 {
+		t.Fatalf("expected 2 emitted chunks, got %d", emitted)
+	}
+}

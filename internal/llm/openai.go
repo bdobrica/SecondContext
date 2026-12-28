@@ -15,9 +15,10 @@ import (
 const MaxOpenAIResponseBodyBytes = 8 << 20
 
 type OpenAIClient struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL      string
+	apiKey       string
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 type openAIChatCompletionsRequest struct {
@@ -59,15 +60,25 @@ type openAIEmbeddingsResponse struct {
 func NewOpenAIClient(cfg config.OpenAIConfig) *OpenAIClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	streamTransport := transport.Clone()
+	if cfg.RequestTimeout > 0 {
+		streamTransport.ResponseHeaderTimeout = cfg.RequestTimeout
+	}
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &OpenAIClient{
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
 		apiKey:  strings.TrimSpace(cfg.APIKey),
 		httpClient: &http.Client{
-			Timeout:   cfg.RequestTimeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       cfg.RequestTimeout,
+			Transport:     transport,
+			CheckRedirect: refuseRedirect,
+		},
+		streamClient: &http.Client{
+			Timeout:       0,
+			Transport:     streamTransport,
+			CheckRedirect: refuseRedirect,
 		},
 	}
 }

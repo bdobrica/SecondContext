@@ -56,3 +56,13 @@ func TestNoteIngestionRejectsBadResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPProviderAlignsNoteTimeoutWithParserTimeout(t *testing.T) {
+	provider := NewHTTPProvider(config.KnowledgeConfig{URL: "http://127.0.0.1:8090", Timeout: 5 * 1e9})
+	if provider.client.Timeout != 5*1e9 {
+		t.Fatalf("expected search timeout 5s, got %v", provider.client.Timeout)
+	}
+	if provider.noteClient == nil || provider.noteClient.Timeout < minNoteIngestTimeout {
+		t.Fatalf("expected note timeout >= %v, got %v", minNoteIngestTimeout, provider.noteClient)
+	}
+}

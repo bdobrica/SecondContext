@@ -58,7 +58,11 @@ func (p *HTTPProvider) IngestNote(ctx context.Context, subject string, input Not
 	req.Header.Set("Authorization", "Bearer "+p.tokens[subject])
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("Idempotency-Key", key)
-	resp, err := p.client.Do(req)
+	client := p.noteClient
+	if client == nil {
+		client = p.client
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fail("unavailable")
 	}

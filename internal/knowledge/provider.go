@@ -95,21 +95,30 @@ type HTTPProvider struct {
 	tokens      map[string]string
 	sharedToken string
 	client      *http.Client
+	noteClient  *http.Client
 }
+
+const minNoteIngestTimeout = 20 * time.Second
 
 func NewHTTPProvider(c config.KnowledgeConfig) *HTTPProvider {
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	noteTimeout := timeout
+	if noteTimeout < minNoteIngestTimeout {
+		noteTimeout = minNoteIngestTimeout
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
+	refuseRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &HTTPProvider{
 		endpoint:    strings.TrimRight(c.URL, "/") + "/v1/search",
 		tokens:      tokenMap(c.Tokens),
 		sharedToken: c.SharedToken,
-		client:      &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		client:      &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: refuseRedirect},
+		noteClient:  &http.Client{Timeout: noteTimeout, Transport: transport, CheckRedirect: refuseRedirect},
 	}
 }
 func tokenMap(entries []config.AuthTokenConfig) map[string]string {
