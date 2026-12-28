@@ -41,7 +41,8 @@ def install_notes(app, settings, owner_dependency, database_dependency):
             if len(filename) > 8192 or "\x00" in filename:
                 raise ServiceError("invalid_request", "Invalid filename", 422)
             data = file.file.read(max(settings.max_input_bytes, settings.max_file_bytes) + 1)
-            selected = select_upload_format(data, filename, file.content_type, "auto")
+            override = format if format in MIME_TYPES else "auto"
+            selected = select_upload_format(data, filename, file.content_type, override)
             if selected not in MIME_TYPES:
                 selected = format
             binary = selected in MIME_TYPES

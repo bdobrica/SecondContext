@@ -54,6 +54,28 @@ def test_personal_file_parsers(settings, fmt):
         )
 
 
+def test_personal_file_rejects_mismatched_binary_format_override(settings):
+    docx_bytes = (FIXTURES / "handbook.docx").read_bytes()
+    with TestClient(create_app(settings)) as client:
+        client.headers["Authorization"] = "Bearer test-owner-a-token-123"
+        # Explicit binary format override must not be bypassed for plain text or wrong binary type.
+        text_as_pdf = client.post(
+            "/v1/notes",
+            data={"purpose": "personal", "name": "Notes", "format": "pdf"},
+            files={"file": ("notes.txt", NOTE.encode())},
+        )
+        assert text_as_pdf.status_code == 422
+        assert text_as_pdf.json()["error"]["code"] == "file_type_mismatch"
+
+        docx_as_pdf = client.post(
+            "/v1/notes",
+            data={"purpose": "personal", "name": "Notes", "format": "pdf"},
+            files={"file": ("notes.docx", docx_bytes)},
+        )
+        assert docx_as_pdf.status_code == 422
+        assert docx_as_pdf.json()["error"]["code"] == "file_type_mismatch"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("uploaded", [False, True])
 def test_reference_notes_keep_existing_ingestion_and_owner_scope(
