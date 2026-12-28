@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, Upload
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -186,6 +186,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def show_candidate(candidate_id: UUID, owner: Owner, session: Database):
         return get_owned(session, Candidate, owner, candidate_id)
 
+    @app.delete("/v1/candidates", status_code=204)
+    def purge_candidates(
+        owner: Owner,
+        session: Database,
+        source_id: UUID | None = None,
+        status: Literal["active", "retracted", "all"] = "all",
+    ):
+        with session.begin():
+            statement = delete(Candidate).where(Candidate.owner_id == owner)
+            if source_id is not None:
+                statement = statement.where(Candidate.source_id == source_id)
+            if status != "all":
+                statement = statement.where(Candidate.status == status)
+            session.execute(statement)
+        return Response(status_code=204)
+
     @app.delete("/v1/candidates/{candidate_id}", status_code=204)
     def purge_candidate(candidate_id: UUID, owner: Owner, session: Database):
         with session.begin():
@@ -202,8 +218,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.delete("/v1/sources/{source_id}", status_code=204)
-    def remove_source(source_id: UUID, owner: Owner, session: Database):
-        delete_source(session, settings, owner, source_id)
+    def remove_source(
+        source_id: UUID,
+        owner: Owner,
+        session: Database,
+        purge_candidates: bool = False,
+    ):
+        delete_source(
+            session,
+            settings,
+            owner,
+            source_id,
+            purge_candidates=purge_candidates,
+        )
         return Response(status_code=204)
 
     @app.post("/v1/search", response_model=SearchResponse, response_model_exclude_none=True)

@@ -1,10 +1,10 @@
 """Small UI-facing summaries and serialized source deletion; no separate UI data store."""
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import load_only
 
 from knowledge_bootstrap.index import IndexError, SearchIndex, owned_filter
-from knowledge_bootstrap.models import Chunk, Document, IngestionJob, Source
+from knowledge_bootstrap.models import Candidate, Chunk, Document, IngestionJob, Source
 from knowledge_bootstrap.pipeline import lock_owner
 from knowledge_bootstrap.schemas import SourceSummaryView, SourceView
 from knowledge_bootstrap.service import ServiceError
@@ -52,7 +52,15 @@ def source_summaries(session, owner, *, source_id=None, limit=50, offset=0):
     ]
 
 
-def delete_source(session, settings, owner, source_id, *, index_factory=None):
+def delete_source(
+    session,
+    settings,
+    owner,
+    source_id,
+    *,
+    index_factory=None,
+    purge_candidates: bool = False,
+):
     """Projection first under writer locks, then canonical FK cascades. Missing = success.
 
     Backend failure leaves canonical data intact for retry. If the PG commit fails after
@@ -66,6 +74,21 @@ def delete_source(session, settings, owner, source_id, *, index_factory=None):
         )
         if source is None:
             return
+        prior_retractions = {}
+        if not purge_candidates:
+            for candidate in session.scalars(
+                select(Candidate)
+                .where(
+                    Candidate.owner_id == owner,
+                    Candidate.source_id == source_id,
+                    Candidate.status == "retracted",
+                )
+                .with_for_update()
+            ):
+                prior_retractions[candidate.id] = (
+                    candidate.retracted_at,
+                    candidate.retraction_reason,
+                )
         try:
             collections = {settings.qdrant_collection}
             projection = source.metadata_json.get("index")
@@ -87,3 +110,28 @@ def delete_source(session, settings, owner, source_id, *, index_factory=None):
                 503,
             ) from None
         session.delete(source)
+        session.flush()
+        if purge_candidates:
+            session.execute(
+                delete(Candidate).where(
+                    Candidate.owner_id == owner,
+                    Candidate.source_id == source_id,
+                )
+            )
+        else:
+            # Retain retracted candidate tombstones for downstream reconciliation,
+            # but scrub full verbatim chunk text and preserve earlier retraction reasons.
+            for candidate in session.scalars(
+                select(Candidate).where(
+                    Candidate.owner_id == owner,
+                    Candidate.source_id == source_id,
+                )
+            ):
+                evidence = dict(candidate.evidence_json or {})
+                if "text" in evidence:
+                    evidence.pop("text", None)
+                    candidate.evidence_json = evidence
+                if candidate.id in prior_retractions:
+                    candidate.retracted_at, candidate.retraction_reason = prior_retractions[
+                        candidate.id
+                    ]

@@ -418,3 +418,23 @@ def test_partial_model_failure_preserves_entire_previous_snapshot(
     assert client.post(f"/v1/sources/{source}/extract", json={}).status_code == 503
     assert calls == 2
     assert client.get("/v1/candidates").json() == before
+
+
+@pytest.mark.integration
+def test_delete_source_scrubs_verbatim_text_and_supports_purge_candidates(
+    extraction_app, sessions
+):
+    client, _, _, _ = extraction_app
+    first = ready(extraction_app, sessions, "Production requires two approvers.")
+    extract(client, first)
+    assert client.delete(f"/v1/sources/{first}").status_code == 204
+    retracted = client.get(f"/v1/candidates?source_id={first}&status=retracted").json()
+    assert len(retracted) == 5
+    assert all("text" not in row["evidence_json"] for row in retracted)
+    assert client.delete(f"/v1/candidates?source_id={first}&status=retracted").status_code == 204
+    assert client.get(f"/v1/candidates?source_id={first}&status=all").json() == []
+
+    second = ready(extraction_app, sessions, "Production requires three approvers.")
+    extract(client, second)
+    assert client.delete(f"/v1/sources/{second}?purge_candidates=true").status_code == 204
+    assert client.get(f"/v1/candidates?source_id={second}&status=all").json() == []
