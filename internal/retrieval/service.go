@@ -169,16 +169,11 @@ func (s *Service) Search(ctx context.Context, params SearchParams) ([]Result, er
 
 	repo := db.NewMemoryRepository(s.pool)
 	if !params.IncludeHistorical {
-		expanded, expandErr := repo.ExpandObservationIDs(ctx, user.ID, ids)
+		expanded, expandErr := repo.ExpandObservationAncestors(ctx, user.ID, ids)
 		if expandErr != nil {
 			return nil, expandErr
 		}
-		for _, id := range expanded {
-			if _, ok := idScores[id]; !ok {
-				ids = append(ids, id)
-				idScores[id] = ScoreBreakdown{Hybrid: maxHybrid}
-			}
-		}
+		ids = mergeExpandedScores(ids, idScores, expanded)
 	}
 	memories, err := repo.ListByIDs(ctx, ids)
 	if err != nil {
@@ -447,6 +442,33 @@ func normalizeByMax(value, maxValue float64) float64 {
 	}
 
 	return value / maxValue
+}
+
+func mergeExpandedScores(ids []string, idScores map[string]ScoreBreakdown, expanded []db.ExpandedObservation) []string {
+	if len(expanded) == 0 {
+		return ids
+	}
+	original := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		original[id] = struct{}{}
+	}
+	for _, item := range expanded {
+		seedScore, ok := idScores[item.SeedID]
+		if !ok {
+			continue
+		}
+		if _, isOriginal := original[item.ID]; isOriginal {
+			continue
+		}
+		existing, exists := idScores[item.ID]
+		if !exists {
+			ids = append(ids, item.ID)
+			idScores[item.ID] = seedScore
+		} else if seedScore.Hybrid > existing.Hybrid {
+			idScores[item.ID] = seedScore
+		}
+	}
+	return ids
 }
 
 func overlap(a, b []string) bool {

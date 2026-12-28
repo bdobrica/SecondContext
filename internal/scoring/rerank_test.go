@@ -1,6 +1,7 @@
 package scoring
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -108,5 +109,42 @@ func TestRankMemoriesAppliesSalienceAndRedundancy(t *testing.T) {
 	}
 	if ranked[1].Breakdown.MaxSimilarityToHigherRanked == 0 {
 		t.Fatal("expected second result to report similarity to the higher-ranked memory")
+	}
+}
+
+func TestRankMemoriesSupportsUnicodeAndGuardsNaNWeights(t *testing.T) {
+	now := time.Date(2026, time.May, 10, 10, 0, 0, 0, time.UTC)
+	candidates := []Candidate{
+		{
+			Memory: models.MemoryItem{
+				ID:         "ru-1",
+				Summary:    "Алексей предпочитает короткие запросы на ревью",
+				Confidence: math.NaN(),
+				CreatedAt:  now,
+			},
+			RetrievalScore: 0.9,
+			Goal:           "подготовить короткие запросы на ревью",
+		},
+		{
+			Memory: models.MemoryItem{
+				ID:         "ru-dup",
+				Summary:    "Алексей предпочитает короткие запросы на ревью",
+				Confidence: 1.0,
+				CreatedAt:  now.Add(-time.Hour),
+			},
+			RetrievalScore: 0.8,
+			Goal:           "подготовить короткие запросы на ревью",
+		},
+	}
+	ranked := RankMemories(candidates, now, config.ScoringConfig{
+		RetrievalWeight:     math.NaN(),
+		RecencyWeight:       math.Inf(1),
+		RedundancyThreshold: math.NaN(),
+	}, 5)
+	if len(ranked) != 1 {
+		t.Fatalf("expected unicode duplicate suppressed, got %d", len(ranked))
+	}
+	if math.IsNaN(ranked[0].Breakdown.Final) || ranked[0].Breakdown.GoalRelevance == 0 {
+		t.Fatalf("unexpected breakdown: %+v", ranked[0].Breakdown)
 	}
 }

@@ -3,6 +3,7 @@ package retrieval
 import (
 	"testing"
 
+	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/qdrant"
 )
 
@@ -14,6 +15,42 @@ func TestBuildSparseVectorProducesStableTokenWeights(t *testing.T) {
 
 	if len(vector.Indices) != 3 {
 		t.Fatalf("expected 3 unique tokens, got %#v", vector)
+	}
+}
+
+func TestBuildSparseVectorSupportsUnicodeScripts(t *testing.T) {
+	for _, sample := range []string{"Алексей предпочитает короткие запросы", "東京 会議 設計", "Müller François résumé"} {
+		vector := BuildSparseVector(sample)
+		if len(vector.Indices) < 2 {
+			t.Fatalf("expected unicode tokens for %q, got %#v", sample, vector)
+		}
+	}
+}
+
+func TestMergeExpandedScoresPropagatesAncestorScore(t *testing.T) {
+	ids := []string{"top-hit", "tail-hit"}
+	scores := map[string]ScoreBreakdown{
+		"top-hit":  {Hybrid: 1.0, Dense: 0.9},
+		"tail-hit": {Hybrid: 0.1, Dense: 0.1},
+	}
+	merged := mergeExpandedScores(ids, scores, []db.ExpandedObservation{
+		{SeedID: "tail-hit", ID: "tail-replacement"},
+		{SeedID: "top-hit", ID: "top-replacement"},
+		{SeedID: "tail-hit", ID: "shared-replacement"},
+		{SeedID: "top-hit", ID: "shared-replacement"},
+		{SeedID: "top-hit", ID: "tail-hit"},
+	})
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 ids, got %v", merged)
+	}
+	if scores["tail-replacement"].Hybrid != 0.1 {
+		t.Fatalf("tail replacement inflated to %f", scores["tail-replacement"].Hybrid)
+	}
+	if scores["top-replacement"].Hybrid != 1.0 || scores["shared-replacement"].Hybrid != 1.0 {
+		t.Fatalf("top/shared replacement lost score: %#v", scores)
+	}
+	if scores["tail-hit"].Hybrid != 0.1 {
+		t.Fatalf("original hit score overwritten: %f", scores["tail-hit"].Hybrid)
 	}
 }
 

@@ -5,17 +5,18 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bdobrica/SecondContext/internal/qdrant"
 )
 
-var tokenPattern = regexp.MustCompile(`[a-z0-9]+`)
+var tokenPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
 func BuildSparseVector(text string) qdrant.SparseVector {
 	tokens := tokenPattern.FindAllString(strings.ToLower(text), -1)
 	weights := make(map[uint32]float64)
 	for _, token := range tokens {
-		if len(token) < 2 {
+		if utf8.RuneCountInString(token) < 2 {
 			continue
 		}
 		weights[hashToken(token)] += 1

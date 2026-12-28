@@ -6,12 +6,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/models"
 )
 
-var rerankTokenPattern = regexp.MustCompile(`[a-z0-9]+`)
+var rerankTokenPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
 type Candidate struct {
 	Memory         models.MemoryItem
@@ -181,7 +182,7 @@ func tokenSet(text string) map[string]struct{} {
 	tokens := rerankTokenPattern.FindAllString(strings.ToLower(text), -1)
 	set := make(map[string]struct{}, len(tokens))
 	for _, token := range tokens {
-		if len(token) < 2 {
+		if utf8.RuneCountInString(token) < 2 {
 			continue
 		}
 		set[token] = struct{}{}
@@ -227,10 +228,10 @@ func normalizedWeights(cfg config.ScoringConfig) config.ScoringConfig {
 }
 
 func clampUnit(value float64) float64 {
-	if value < 0 {
+	if math.IsNaN(value) || value < 0 {
 		return 0
 	}
-	if value > 1 {
+	if math.IsInf(value, 1) || value > 1 {
 		return 1
 	}
 
@@ -238,10 +239,10 @@ func clampUnit(value float64) float64 {
 }
 
 func clampThreshold(value float64) float64 {
-	if value <= 0 {
+	if math.IsNaN(value) || value <= 0 {
 		return 0.82
 	}
-	if value > 1 {
+	if math.IsInf(value, 1) || value > 1 {
 		return 1
 	}
 
@@ -249,7 +250,7 @@ func clampThreshold(value float64) float64 {
 }
 
 func positiveOr(value, fallback float64) float64 {
-	if value <= 0 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
 		return fallback
 	}
 

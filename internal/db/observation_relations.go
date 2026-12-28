@@ -3,34 +3,87 @@ package db
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 
 	"github.com/bdobrica/SecondContext/internal/models"
 )
 
-// Expand forward from a semantic hit so a paraphrased replacement cannot be
-// missed merely because the index ranked its obsolete wording more highly.
-func (r *MemoryRepository) ExpandObservationIDs(ctx context.Context, user string, ids []string) ([]string, error) {
-	rows, err := r.pool.Query(ctx, `WITH RECURSIVE related(id) AS (
- SELECT id FROM memory_items WHERE user_id=$1 AND id=ANY($2::uuid[])
- UNION SELECT r.newer_id FROM ready_observation_relations r JOIN related p ON p.id=r.prior_id WHERE r.user_id=$1
- ) SELECT id::text FROM related LIMIT 201`, user, ids)
+const maxExpandedObservationRelations = 200
+
+type ExpandedObservation struct {
+	SeedID string
+	ID     string
+}
+
+// Expand forward from semantic hits so a paraphrased replacement cannot be missed
+// merely because the index ranked its obsolete wording more highly. Returns only
+// newly reached (seed_id, newer_id) pairs so callers can propagate ancestor scores
+// and cap added expansions independently of the seed set size.
+func (r *MemoryRepository) ExpandObservationAncestors(ctx context.Context, user string, ids []string) ([]ExpandedObservation, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `WITH RECURSIVE related(seed_id, id, depth) AS (
+ SELECT id, id, 0 FROM memory_items WHERE user_id=$1 AND id=ANY($2::uuid[])
+ UNION
+ SELECT p.seed_id, r.newer_id, p.depth + 1
+ FROM ready_observation_relations r
+ JOIN related p ON p.id=r.prior_id
+ WHERE r.user_id=$1 AND p.depth < 16
+ ) SELECT DISTINCT seed_id::text, id::text FROM related WHERE seed_id<>id LIMIT $3`, user, ids, maxExpandedObservationRelations)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := []string{}
+	result := make([]ExpandedObservation, 0)
+	for rows.Next() {
+		var item ExpandedObservation
+		if err = rows.Scan(&item.SeedID, &item.ID); err != nil {
+			return nil, err
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+// ExpandObservationIDs returns existing user-owned seed IDs plus forward-linked
+// replacement IDs, bounding newly added relations without failing large seed sets.
+func (r *MemoryRepository) ExpandObservationIDs(ctx context.Context, user string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return []string{}, nil
+	}
+	rows, err := r.pool.Query(ctx, `SELECT id::text FROM memory_items WHERE user_id=$1 AND id=ANY($2::uuid[])`, user, ids)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(ids))
+	result := make([]string, 0, len(ids))
 	for rows.Next() {
 		var id string
 		if err = rows.Scan(&id); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		result = append(result, id)
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			result = append(result, id)
+		}
 	}
-	if len(result) > 200 {
-		return nil, fmt.Errorf("observation relation expansion limit exceeded")
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
-	return result, rows.Err()
+	rows.Close()
+	expanded, err := r.ExpandObservationAncestors(ctx, user, result)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range expanded {
+		if _, ok := seen[item.ID]; !ok {
+			seen[item.ID] = struct{}{}
+			result = append(result, item.ID)
+		}
+	}
+	return result, nil
 }
 
 // Derived metadata is read from current canonical relations, never persisted in
