@@ -270,10 +270,7 @@ func (s *Service) Delete(ctx context.Context, memoryID string) error {
 		return err
 	}
 
-	pointID := record.QdrantPointID
-	if record.Source == "conversation" || record.Source == "meeting_note" {
-		pointID = record.ID
-	}
+	pointID := firstNonEmpty(record.QdrantPointID, record.ID)
 	if pointID != "" {
 		if err := s.qdrant.DeletePoint(ctx, s.cfg.Qdrant.Collection, pointID); err != nil {
 			return &Error{StatusCode: http.StatusBadGateway, Message: "failed to delete memory from qdrant", Type: "server_error", Code: "qdrant_delete_failed"}

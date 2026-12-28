@@ -158,8 +158,23 @@ func (c *Client) DeletePoint(ctx context.Context, collection, pointID string) er
 	if err != nil {
 		return err
 	}
-
-	return c.do(ctx, http.MethodPost, "/collections/"+collection+"/points/delete", body, nil)
+	var result struct {
+		Result struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	err = c.do(ctx, http.MethodPost, "/collections/"+collection+"/points/delete?wait=true", body, &result)
+	if err != nil {
+		var response *responseError
+		if errors.As(err, &response) && response.statusCode == 404 && response.collectionNotFound {
+			return nil
+		}
+		return err
+	}
+	if result.Result.Status != "completed" {
+		return fmt.Errorf("index delete incomplete")
+	}
+	return nil
 }
 
 func (c *Client) Search(ctx context.Context, collection string, vector []float64, limit int) ([]SearchResult, error) {

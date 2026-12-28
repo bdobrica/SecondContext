@@ -320,11 +320,15 @@ func (s *Server) invalidateProjection(ctx context.Context, tx pgx.Tx, user strin
 		return err
 	}
 	for _, item := range refs {
-		// Conversational observations derived from these sessions are indexed.
-		// Remove their points before the SQL cascade; failures leave a retryable
+		// Conversational and ingested memories linked to these sessions are indexed.
+		// Remove their points before deleting the SQL rows; failures leave a retryable
 		// operation rather than orphaning private source text in the vector store.
-		points, e := tx.Query(ctx, `SELECT m.id::text FROM memory_items m JOIN learning_captures c ON c.id=m.capture_id JOIN sessions s ON s.id=c.session_id
-		 WHERE c.user_id=$1 AND s.external_id IN (SELECT session_external_id FROM context_projection_sessions WHERE user_id=$1 AND kind=$2 AND record_id=$3)`, user, item.Kind, item.ID)
+		points, e := tx.Query(ctx, `SELECT DISTINCT COALESCE(NULLIF(m.qdrant_point_id,''), m.id::text)
+		 FROM memory_items m
+		 LEFT JOIN learning_captures c ON c.id=m.capture_id
+		 JOIN sessions s ON (s.id=m.session_id OR s.id=c.session_id)
+		 WHERE m.user_id=$1 AND s.user_id=$1
+		 AND s.external_id IN (SELECT session_external_id FROM context_projection_sessions WHERE user_id=$1 AND kind=$2 AND record_id=$3)`, user, item.Kind, item.ID)
 		if e != nil {
 			return e
 		}
@@ -346,6 +350,15 @@ func (s *Server) invalidateProjection(ctx context.Context, tx pgx.Tx, user strin
 			if e = qdrant.NewClient(s.cfg.Qdrant).DeletePoint(ctx, s.cfg.Qdrant.Collection, id); e != nil {
 				return e
 			}
+		}
+		// Explicitly delete non-capture memories linked to the erased sessions so
+		// memory_items.session_id ON DELETE SET NULL cannot leave them behind.
+		_, err = tx.Exec(ctx, `DELETE FROM memory_items m
+		 USING sessions s
+		 WHERE m.user_id=$1 AND s.user_id=$1 AND m.session_id=s.id
+		 AND s.external_id IN (SELECT session_external_id FROM context_projection_sessions WHERE user_id=$1 AND kind=$2 AND record_id=$3)`, user, item.Kind, item.ID)
+		if err != nil {
+			return err
 		}
 		// The entire linked session is removed, including user text, assistant drafts
 		// and retained context packets. No projection content enters legacy vectors.

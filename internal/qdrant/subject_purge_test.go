@@ -66,6 +66,44 @@ func TestUpsertsCompleteBeforeSubjectFenceRelease(t *testing.T) {
 	}
 }
 
+func TestDeletePointRequiresCompletedAndIgnoresMissingCollection(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		ok     bool
+	}{
+		{200, `{"result":{"status":"completed"}}`, true},
+		{200, `{"result":{"status":"acknowledged"}}`, false},
+		{200, `{}`, false},
+		{404, `{"status":{"error":"Collection test not found"}}`, true},
+		{404, `not found`, false},
+		{503, `{"status":{"error":"Collection test not found"}}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("wait") != "true" {
+				t.Error("delete point must wait")
+			}
+			var body struct {
+				Points []string `json:"points"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if len(body.Points) != 1 || body.Points[0] != "point-1" {
+				t.Errorf("unexpected points payload: %#v", body.Points)
+			}
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		c := &Client{baseURL: server.URL, httpClient: server.Client()}
+		err := c.DeletePoint(context.Background(), "test", "point-1")
+		server.Close()
+		if (err == nil) != tc.ok {
+			t.Fatalf("status %d (%s): %v", tc.status, tc.body, err)
+		}
+	}
+}
+
 func TestEnsureCollectionClassifiesSanitizedConflict(t *testing.T) {
 	for _, status := range []int{409, 503} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
