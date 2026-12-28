@@ -176,6 +176,20 @@ func TestLoadRejectsInvalidTrustedProxyCIDRs(t *testing.T) {
 	}
 }
 
+func TestLoadRequiresAuthOutsideDevelopment(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("AUTH_ENABLED", "false")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AUTH_ENABLED") {
+		t.Fatalf("expected production without auth to fail, got %v", err)
+	}
+
+	t.Setenv("AUTH_ENABLED", "true")
+	t.Setenv("AUTH_BEARER_TOKENS", "user-a=secret-token-a")
+	if _, err := Load(); err != nil {
+		t.Fatalf("expected production with auth enabled to succeed, got %v", err)
+	}
+}
+
 func stringPointer(value string) *string {
 	return &value
 }

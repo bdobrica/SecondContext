@@ -11,7 +11,7 @@ services:
       timeout: 5s
       retries: 30
     ports:
-      - "${INTEGRATION_POSTGRES_PORT:-55432}:5432"
+      - "127.0.0.1:${INTEGRATION_POSTGRES_PORT:-55432}:5432"
 
   qdrant:
     image: qdrant/qdrant:v1.15.5
@@ -21,4 +21,4 @@ services:
       timeout: 5s
       retries: 30
     ports:
-      - "${INTEGRATION_QDRANT_PORT:-56333}:6333"
+      - "127.0.0.1:${INTEGRATION_QDRANT_PORT:-56333}:6333"

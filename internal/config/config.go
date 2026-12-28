@@ -162,6 +162,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	appEnv := getEnv("APP_ENV", "development")
+	if !IsDevelopmentLikeEnv(appEnv) && !authEnabled {
+		return Config{}, fmt.Errorf("AUTH_ENABLED=true is required outside development environments")
+	}
 	if len(serviceTokens) > 0 && !authEnabled {
 		return Config{}, fmt.Errorf("AUTH_SERVICE_TOKENS requires AUTH_ENABLED")
 	}
@@ -252,7 +256,7 @@ func Load() (Config, error) {
 		History:   history,
 		App: AppConfig{
 			Name: getEnv("APP_NAME", "second-context"),
-			Env:  getEnv("APP_ENV", "development"),
+			Env:  appEnv,
 		},
 		Auth: AuthConfig{
 			Enabled:       authEnabled,
@@ -313,6 +317,15 @@ func Load() (Config, error) {
 			RedundancyThreshold: redundancyThreshold,
 		},
 	}, nil
+}
+
+func IsDevelopmentLikeEnv(environment string) bool {
+	switch strings.ToLower(strings.TrimSpace(environment)) {
+	case "", "development", "dev", "local", "test":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c PostgresConfig) ConnectionString() string {

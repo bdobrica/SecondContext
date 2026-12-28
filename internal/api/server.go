@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/bdobrica/SecondContext/internal/config"
@@ -121,12 +120,7 @@ func (s *Server) debugEndpointsEnabled() bool {
 }
 
 func isDevelopmentLikeEnv(environment string) bool {
-	switch strings.ToLower(strings.TrimSpace(environment)) {
-	case "", "development", "dev", "local", "test":
-		return true
-	default:
-		return false
-	}
+	return config.IsDevelopmentLikeEnv(environment)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
