@@ -71,6 +71,10 @@ func TestResolveContextPeopleConservative(t *testing.T) {
 		{input: "Ask Alex and Alex Chen", people: []string{"Alex Chen"}, ambiguous: []string{"Alex"}},
 		{input: "Alexandra needs help", refs: []string{"Alexandra"}, people: []string{"Alexandra"}},
 		{input: "Zoë's preference", people: []string{"Zoë Smith"}},
+		{input: "Tell Alex I sent it", ambiguous: []string{"Alex"}},
+		{input: "Help me email Alex ASAP", ambiguous: []string{"Alex"}},
+		{input: "Send Alex PR notes", ambiguous: []string{"Alex"}},
+		{input: "Ask Alex Friday", ambiguous: []string{"Alex"}},
 		{input: "How do I bake sourdough?"},
 	}
 	for _, tc := range cases {

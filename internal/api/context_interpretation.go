@@ -182,6 +182,27 @@ func containsPhrase(text, phrase string) bool {
 	return false
 }
 
+var nonSurnameCapitalizedWords = map[string]bool{
+	"monday": true, "tuesday": true, "wednesday": true, "thursday": true,
+	"friday": true, "saturday": true, "sunday": true,
+	"january": true, "february": true, "march": true, "april": true,
+	"may": true, "june": true, "july": true, "august": true,
+	"september": true, "october": true, "november": true, "december": true,
+}
+
+func isLikelyNameExtension(base, match string) bool {
+	suffix := strings.TrimSpace(match[len(base):])
+	if suffix == "" {
+		return false
+	}
+	for _, word := range strings.Fields(suffix) {
+		if nonSurnameCapitalizedWords[strings.ToLower(word)] {
+			return false
+		}
+	}
+	return true
+}
+
 // Full names and explicit aliases are supported. A first name is a reference,
 // never an automatic merge: multiple matching labels require clarification.
 func resolveContextPeople(references []string, evidence string, known []contextPerson) (resolved, ambiguous []string) {
@@ -196,9 +217,15 @@ func resolveContextPeople(references []string, evidence string, known []contextP
 			if containsPhrase(evidence, name) {
 				refs = append(refs, name)
 				// Do not silently map an unfamiliar capitalized surname onto a known
-				// first-name label when interpretation falls back or returns a short name.
-				extension := regexp.MustCompile("(?i:" + regexp.QuoteMeta(name) + ")" + `(?:[\t ]+\p{Lu}[\p{L}\p{M}'’-]*)+`)
-				refs = append(refs, extension.FindAllString(evidence, -1)...)
+				// first-name label when interpretation falls back or returns a short name,
+				// while ignoring single-letter words ("I"), all-caps acronyms ("ASAP", "PR"),
+				// and calendar words ("Friday").
+				extension := regexp.MustCompile("(?i:" + regexp.QuoteMeta(name) + ")" + `(?:[\t ]+\p{Lu}['’]?\p{Ll}[\p{L}\p{M}'’-]*)+`)
+				for _, match := range extension.FindAllString(evidence, -1) {
+					if isLikelyNameExtension(name, match) {
+						refs = append(refs, match)
+					}
+				}
 			}
 		}
 	}
