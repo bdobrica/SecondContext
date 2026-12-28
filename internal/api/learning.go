@@ -15,6 +15,7 @@ import (
 	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/llm"
 	memsvc "github.com/bdobrica/SecondContext/internal/memory"
+	"github.com/bdobrica/SecondContext/internal/models"
 	"github.com/bdobrica/SecondContext/internal/qdrant"
 	"github.com/bdobrica/SecondContext/internal/retrieval"
 	"github.com/jackc/pgx/v5"
@@ -38,24 +39,79 @@ func chatCaptureMessages(request chatInput) []llm.Message {
 	return messages
 }
 
-// Hash the ordered prefix, not the text alone. Equal reports at different positions
-// or in different dialogue have different identities. No conversation is inferred
-// from an API key. An identical fresh transcript without an ID is ambiguous.
+// Capture only the latest user turn, keyed by its scope and immediately preceding
+// dialogue turn. Equal reports after different turns still have distinct identities,
+// while sliding or trimming older history from the front of a client window never
+// re-extracts earlier messages or resurrects forgotten/corrected observations.
 func suppliedCaptureSources(messages []llm.Message, scope string) []captureSource {
-	h := sha256.New()
-	_, _ = h.Write([]byte("conversational-learning-1:" + scope))
-	var sources []captureSource
+	dialogue := make([]llm.Message, 0, len(messages))
 	for _, message := range messages {
 		if message.Role == "system" || message.Role == "developer" {
 			continue
 		}
-		raw, _ := json.Marshal(message)
-		_, _ = h.Write(raw)
-		if message.Role == "user" && strings.TrimSpace(message.Content) != "" {
-			sources = append(sources, captureSource{Key: hex.EncodeToString(h.Sum(nil)), Text: message.Content})
+		dialogue = append(dialogue, message)
+	}
+	if len(dialogue) == 0 {
+		return nil
+	}
+	last := dialogue[len(dialogue)-1]
+	if last.Role != "user" || strings.TrimSpace(last.Content) == "" {
+		return nil
+	}
+	// Include the immediately preceding turn (any assistant/tool messages before the
+	// latest user turn plus at most one prior user message) so retries after earlier
+	// window truncation hash identically while repeated utterances remain distinct.
+	start := len(dialogue) - 1
+	for start > 0 {
+		start--
+		if dialogue[start].Role == "user" {
+			break
 		}
 	}
-	return sources
+	h := sha256.New()
+	_, _ = h.Write([]byte("conversational-learning-2:" + scope))
+	for _, message := range dialogue[start:] {
+		raw, _ := json.Marshal(message)
+		_, _ = h.Write(raw)
+	}
+	return []captureSource{{Key: hex.EncodeToString(h.Sum(nil)), Text: last.Content}}
+}
+
+func memoryQdrantPayload(record models.MemoryItem) map[string]any {
+	var expiresAt any
+	if record.ExpiresAt != nil {
+		expiresAt = record.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return map[string]any{
+		"memory_id":     record.ID,
+		"user_id":       record.UserID,
+		"summary":       record.Summary,
+		"type":          record.MemoryType,
+		"people":        record.People,
+		"topics":        record.Topics,
+		"importance":    record.Importance,
+		"utility":       record.Utility,
+		"belief_impact": record.BeliefImpact,
+		"confidence":    record.Confidence,
+		"expires_at":    expiresAt,
+	}
+}
+
+func skippedObservationIndices(sourceMetadata []byte) map[int]bool {
+	if len(sourceMetadata) == 0 {
+		return nil
+	}
+	var meta struct {
+		SkipIndices []int `json:"skip_indices"`
+	}
+	if err := json.Unmarshal(sourceMetadata, &meta); err != nil || len(meta.SkipIndices) == 0 {
+		return nil
+	}
+	skipped := make(map[int]bool, len(meta.SkipIndices))
+	for _, index := range meta.SkipIndices {
+		skipped[index] = true
+	}
+	return skipped
 }
 
 func (s *Server) enqueueLearning(r *http.Request, request createResponseRequest, messages []llm.Message, sessionExternal, turn string) string {
@@ -275,9 +331,9 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	if len(c.Observations) > 0 {
 		err = json.Unmarshal(c.Observations, &observations)
 	} else if c.Kind == "meeting_note" {
-		var meta map[string]string
+		var meta map[string]any
 		_ = json.Unmarshal(c.SourceMetadata, &meta)
-		observations, err = memsvc.ExtractMeetingObservations(ctx, s.llm, s.cfg.OpenAI.ChatModel, c.Text, meta["title"], meta["meeting_date"], c.Observed)
+		observations, err = memsvc.ExtractMeetingObservations(ctx, s.llm, s.cfg.OpenAI.ChatModel, c.Text, stringFromMap(meta, "title"), stringFromMap(meta, "meeting_date"), c.Observed)
 	} else {
 		observations, err = memsvc.ExtractObservations(ctx, s.llm, s.cfg.OpenAI.ChatModel, c.Text, c.Observed)
 	}
@@ -286,7 +342,7 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	}
 	// A pause/purge while extraction ran should stop subsequent provider stages,
 	// as well as publication. The final fenced check still decides publication.
-	if _, err = loadLearningCapture(ctx, conn, id); errors.Is(err, pgx.ErrNoRows) {
+	if c, err = loadLearningCapture(ctx, conn, id); errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	} else if err != nil {
 		return err
@@ -296,17 +352,23 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 			return err
 		}
 	}
-	plans, err := s.planObservationRelations(ctx, c, observations)
+	skipped := skippedObservationIndices(c.SourceMetadata)
+	plans, err := s.planObservationRelations(ctx, c, observations, skipped)
 	if err != nil {
 		return err
 	}
-	if _, err = loadLearningCapture(ctx, conn, id); errors.Is(err, pgx.ErrNoRows) {
+	if c, err = loadLearningCapture(ctx, conn, id); errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	} else if err != nil {
 		return err
 	}
+	skipped = skippedObservationIndices(c.SourceMetadata)
 	vectors := make([][]float64, len(observations))
+	vectorSize := 0
 	for i, o := range observations {
+		if skipped[i] {
+			continue
+		}
 		embedded, e := s.llm.Embed(ctx, llm.EmbedRequest{Model: s.cfg.OpenAI.EmbeddingModel, Input: o.Summary})
 		if e != nil {
 			return e
@@ -315,6 +377,9 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 			return fmt.Errorf("empty observation embedding")
 		}
 		vectors[i] = embedded.Vector
+		if vectorSize == 0 {
+			vectorSize = len(embedded.Vector)
+		}
 	}
 	index := qdrant.NewClient(s.cfg.Qdrant)
 	// Expensive extraction/embedding ran outside the subject lock. Revalidate all
@@ -329,13 +394,14 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	if err != nil {
 		return err
 	}
+	skipped = skippedObservationIndices(c.SourceMetadata)
 	if c.Session != "" {
 		if err = db.CheckHistorySession(ctx, conn, c.User, c.Session); err != nil {
 			return err
 		}
 	}
-	if len(vectors) > 0 {
-		if err = index.EnsureCollection(ctx, s.cfg.Qdrant.Collection, len(vectors[0])); err != nil {
+	if vectorSize > 0 {
+		if err = index.EnsureCollection(ctx, s.cfg.Qdrant.Collection, vectorSize); err != nil {
 			return err
 		}
 	}
@@ -346,11 +412,17 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	repo := db.NewMemoryRepositoryWithQueries(conn)
 	recordIDs := make([]string, len(observations))
 	for i, o := range observations {
+		if skipped[i] {
+			continue
+		}
 		metadataMap := map[string]any{"capture_id": id, "observation_index": i, "source_reference": "capture:" + id, "speaker": "user", "observed_at": c.Observed.UTC().Format(time.RFC3339Nano), "evidence": o.Evidence, "source_quote": o.Quote, "time_scope": o.TimeScope}
 		if c.Kind == "meeting_note" {
-			var meta map[string]string
+			var meta map[string]any
 			_ = json.Unmarshal(c.SourceMetadata, &meta)
 			for k, v := range meta {
+				if k == "skip_indices" {
+					continue
+				}
 				metadataMap[k] = v
 			}
 			metadataMap["speaker"] = o.Speaker
@@ -375,7 +447,7 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 		if state.QdrantStatus == "completed" {
 			continue
 		}
-		if err = index.UpsertPoint(ctx, s.cfg.Qdrant.Collection, qdrant.Point{ID: record.ID, DenseVector: vectors[i], SparseVector: retrieval.BuildSparseVector(record.Summary), Payload: map[string]any{"memory_id": record.ID, "user_id": record.UserID, "summary": record.Summary, "type": record.MemoryType, "people": record.People, "topics": record.Topics, "expires_at": record.ExpiresAt}}); err != nil {
+		if err = index.UpsertPoint(ctx, s.cfg.Qdrant.Collection, qdrant.Point{ID: record.ID, DenseVector: vectors[i], SparseVector: retrieval.BuildSparseVector(record.Summary), Payload: memoryQdrantPayload(record)}); err != nil {
 			return err
 		}
 		if err = repo.UpdateQdrantPointID(ctx, record.ID, record.ID); err != nil {
@@ -392,6 +464,9 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	}
 	defer tx.Rollback(ctx)
 	for i, recordID := range recordIDs {
+		if recordID == "" {
+			continue
+		}
 		if err = publishObservationRelations(ctx, tx, c.User, recordID, plans[i]); err != nil {
 			return err
 		}
@@ -489,12 +564,47 @@ func (s *Server) handleLearningRetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) setLearning(ctx context.Context, user string, enabled bool) error {
+	if !enabled {
+		rows, err := s.dbPool.Query(ctx, `SELECT m.id::text, COALESCE(NULLIF(m.qdrant_point_id,''), m.id::text)
+		 FROM memory_items m JOIN learning_captures c ON c.id=m.capture_id
+		 WHERE m.user_id=$1 AND c.status IN ('pending','failed') AND NOT (m.metadata ? 'corrected_at')`, user)
+		if err != nil {
+			return err
+		}
+		type partialMemory struct{ id, pointID string }
+		var partial []partialMemory
+		for rows.Next() {
+			var item partialMemory
+			if err = rows.Scan(&item.id, &item.pointID); err != nil {
+				rows.Close()
+				return err
+			}
+			partial = append(partial, item)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(partial) > 0 {
+			index := qdrant.NewClient(s.cfg.Qdrant)
+			for _, item := range partial {
+				if err = index.DeletePoint(ctx, s.cfg.Qdrant.Collection, item.pointID); err != nil {
+					s.logger.Warn("cleanup partial capture vector failed", "memory_id", item.id)
+				}
+			}
+		}
+	}
 	tx, err := s.dbPool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	_, err = tx.Exec(ctx, `INSERT INTO learning_settings(user_id,enabled) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET enabled=EXCLUDED.enabled`, user, enabled)
+	if err == nil && !enabled {
+		_, err = tx.Exec(ctx, `DELETE FROM memory_items m USING learning_captures c
+		 WHERE m.capture_id=c.id AND m.user_id=$1 AND c.status IN ('pending','failed') AND NOT (m.metadata ? 'corrected_at')`, user)
+	}
 	if err == nil && !enabled {
 		_, err = tx.Exec(ctx, `UPDATE learning_captures SET status='suppressed',source_text='',source_metadata='{}',observations=NULL,error_code='' WHERE user_id=$1 AND status IN ('pending','failed')`, user)
 	}

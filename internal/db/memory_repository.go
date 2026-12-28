@@ -222,10 +222,16 @@ func (r *MemoryRepository) ListByUser(ctx context.Context, userID string, limit 
 	}
 
 	query := `
-		SELECT id::text, user_id::text, COALESCE(session_id::text, ''), COALESCE(source_message_id::text, ''), COALESCE(qdrant_point_id, ''), memory_type, source, raw_text, summary, people, topics, importance, utility, belief_impact, confidence, expires_at, metadata, created_at, updated_at
-		FROM memory_items
-		WHERE user_id = $1::uuid
-		ORDER BY created_at DESC
+		SELECT m.id::text, m.user_id::text, COALESCE(m.session_id::text, ''), COALESCE(m.source_message_id::text, ''), COALESCE(m.qdrant_point_id, ''), m.memory_type, m.source, m.raw_text, m.summary, m.people, m.topics, m.importance, m.utility, m.belief_impact, m.confidence, m.expires_at, m.metadata, m.created_at, m.updated_at
+		FROM memory_items m
+		WHERE m.user_id = $1::uuid
+		AND (m.capture_id IS NULL OR EXISTS (
+			SELECT 1 FROM learning_captures c WHERE c.id = m.capture_id
+			AND (c.status <> 'suppressed' OR m.metadata ? 'corrected_at')
+			AND NOT EXISTS (SELECT 1 FROM sessions s JOIN context_session_fences f ON f.user_id = s.user_id AND f.session_external_id = s.external_id WHERE s.id = c.session_id)
+		))
+		AND NOT EXISTS (SELECT 1 FROM sessions s JOIN context_session_fences f ON f.user_id = s.user_id AND f.session_external_id = s.external_id WHERE s.id = m.session_id)
+		ORDER BY m.created_at DESC, m.id DESC
 		LIMIT $2
 	`
 
@@ -277,10 +283,16 @@ func (r *MemoryRepository) ListBySession(ctx context.Context, sessionID string, 
 	}
 
 	query := `
-		SELECT id::text, user_id::text, COALESCE(session_id::text, ''), COALESCE(source_message_id::text, ''), COALESCE(qdrant_point_id, ''), memory_type, source, raw_text, summary, people, topics, importance, utility, belief_impact, confidence, expires_at, metadata, created_at, updated_at
-		FROM memory_items
-		WHERE session_id = $1::uuid
-		ORDER BY created_at DESC
+		SELECT m.id::text, m.user_id::text, COALESCE(m.session_id::text, ''), COALESCE(m.source_message_id::text, ''), COALESCE(m.qdrant_point_id, ''), m.memory_type, m.source, m.raw_text, m.summary, m.people, m.topics, m.importance, m.utility, m.belief_impact, m.confidence, m.expires_at, m.metadata, m.created_at, m.updated_at
+		FROM memory_items m
+		WHERE m.session_id = $1::uuid
+		AND (m.capture_id IS NULL OR EXISTS (
+			SELECT 1 FROM learning_captures c WHERE c.id = m.capture_id
+			AND (c.status <> 'suppressed' OR m.metadata ? 'corrected_at')
+			AND NOT EXISTS (SELECT 1 FROM sessions s JOIN context_session_fences f ON f.user_id = s.user_id AND f.session_external_id = s.external_id WHERE s.id = c.session_id)
+		))
+		AND NOT EXISTS (SELECT 1 FROM sessions s JOIN context_session_fences f ON f.user_id = s.user_id AND f.session_external_id = s.external_id WHERE s.id = m.session_id)
+		ORDER BY m.created_at DESC, m.id DESC
 		LIMIT $2
 	`
 

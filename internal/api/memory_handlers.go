@@ -148,6 +148,8 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, http.StatusBadRequest, "memory id is required", "invalid_request_error", "missing_memory_id", "memoryID")
 		return
 	}
+	var captureID string
+	obsIndex := -1
 	if s.dbPool != nil {
 		record, err := db.NewMemoryRepository(s.dbPool).GetByID(r.Context(), memoryID)
 		if err != nil {
@@ -166,7 +168,8 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if record.Source == "conversation" || record.Source == "meeting_note" {
-			if err := s.suppressMemoryCapture(r.Context(), memoryID); err != nil {
+			captureID, obsIndex, err = s.memoryCaptureSlot(r.Context(), memoryID)
+			if err != nil {
 				s.writeMemoryError(w, r, err)
 				return
 			}
@@ -177,6 +180,12 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 	if err := service.Delete(r.Context(), memoryID); err != nil {
 		s.writeMemoryError(w, r, err)
 		return
+	}
+	if s.dbPool != nil && captureID != "" {
+		if err := recordSkippedCaptureObservation(r.Context(), s.dbPool, captureID, obsIndex); err != nil {
+			s.writeMemoryError(w, r, err)
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusOK, memoryDeleteResponse{ID: memoryID, Deleted: true})

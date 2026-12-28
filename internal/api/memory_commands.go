@@ -17,6 +17,46 @@ import (
 // Broader paraphrased belief updates are CL4, not an unvalidated mutation parser.
 type memoryCommand struct{ Action, Target, Summary string }
 
+func trimASCIIPrefixFold(raw, asciiPrefix string) (string, bool) {
+	if len(raw) < len(asciiPrefix) || !strings.EqualFold(raw[:len(asciiPrefix)], asciiPrefix) {
+		return "", false
+	}
+	return raw[len(asciiPrefix):], true
+}
+
+// Split "<target> to <summary>" safely on UTF-8 boundaries without indexing raw
+// strings using byte offsets from strings.ToLower, and honor quoted targets that
+// themselves contain " to ".
+func splitCorrectTargetAndSummary(input string) (string, string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return "", "", false
+	}
+	var openQuote, closeQuote string
+	switch {
+	case strings.HasPrefix(trimmed, `"`):
+		openQuote, closeQuote = `"`, `"`
+	case strings.HasPrefix(trimmed, "“"):
+		openQuote, closeQuote = "“", "”"
+	}
+	if openQuote != "" {
+		rest := trimmed[len(openQuote):]
+		if end := strings.Index(rest, closeQuote); end >= 0 {
+			quotedTarget := strings.TrimSpace(rest[:end])
+			after := strings.TrimSpace(rest[end+len(closeQuote):])
+			if suffix, ok := trimASCIIPrefixFold(after, "to "); ok {
+				return quotedTarget, strings.TrimSpace(suffix), true
+			}
+		}
+	}
+	for i := 0; i+4 <= len(trimmed); i++ {
+		if trimmed[i] == ' ' && (trimmed[i+1] == 't' || trimmed[i+1] == 'T') && (trimmed[i+2] == 'o' || trimmed[i+2] == 'O') && trimmed[i+3] == ' ' {
+			return strings.TrimSpace(trimmed[:i]), strings.TrimSpace(trimmed[i+4:]), true
+		}
+	}
+	return "", "", false
+}
+
 func parseMemoryCommand(messages []llm.Message) memoryCommand {
 	if len(messages) == 0 || messages[len(messages)-1].Role != "user" {
 		return memoryCommand{}
@@ -25,14 +65,13 @@ func parseMemoryCommand(messages []llm.Message) memoryCommand {
 	if len(raw) > 4096 || strings.ContainsAny(raw, "\n\r") {
 		return memoryCommand{}
 	}
-	lower := strings.ToLower(strings.TrimSuffix(raw, "."))
 	for _, verb := range []string{"please ", "can you ", "could you "} {
-		if strings.HasPrefix(lower, verb) {
-			raw = raw[len(verb):]
-			lower = lower[len(verb):]
+		if rest, ok := trimASCIIPrefixFold(raw, verb); ok {
+			raw = rest
 			break
 		}
 	}
+	lower := strings.ToLower(strings.TrimSuffix(raw, "."))
 	switch strings.TrimRight(lower, "?!.") {
 	case "pause learning", "stop learning":
 		return memoryCommand{Action: "pause"}
@@ -46,21 +85,19 @@ func parseMemoryCommand(messages []llm.Message) memoryCommand {
 		{"forget what you remember about ", "forget"}, {"forget memory ", "forget"},
 		{"correct what you remember about ", "correct"}, {"correct memory ", "correct"},
 	} {
-		if !strings.HasPrefix(strings.ToLower(raw), prefix.Text) {
+		rest, ok := trimASCIIPrefixFold(raw, prefix.Text)
+		if !ok {
 			continue
 		}
-		target := strings.TrimSpace(raw[len(prefix.Text):])
+		target := strings.TrimSpace(rest)
 		summary := ""
 		if prefix.Action == "correct" {
-			at := strings.Index(strings.ToLower(target), " to ")
-			if at < 0 {
+			parsedTarget, parsedSummary, found := splitCorrectTargetAndSummary(target)
+			if !found || parsedSummary == "" || len(parsedSummary) > 2000 {
 				return memoryCommand{Action: "help"}
 			}
-			summary = strings.TrimSpace(target[at+4:])
-			target = strings.TrimSpace(target[:at])
-			if summary == "" || len(summary) > 2000 {
-				return memoryCommand{Action: "help"}
-			}
+			target = parsedTarget
+			summary = parsedSummary
 		} else {
 			target = strings.TrimRight(target, "?.")
 		}
@@ -158,10 +195,14 @@ func (s *Server) executeMemoryCommand(ctx context.Context, request createRespons
 		}
 		return fmt.Sprintf("Corrected memory %s: %s\nThe original source, labels and expiry are retained; dependent summaries were invalidated. Future personal recall uses the correction when this observation is eligible.", m.ID, m.Summary), nil
 	}
-	if err = s.suppressMemoryCapture(ctx, m.ID); err != nil {
+	captureID, obsIndex, err := s.memoryCaptureSlot(ctx, m.ID)
+	if err != nil {
 		return "", err
 	}
 	if err = memsvc.NewService(s.cfg, s.dbPool, s.llm).Delete(ctx, m.ID); err != nil {
+		return "", err
+	}
+	if err = recordSkippedCaptureObservation(ctx, s.dbPool, captureID, obsIndex); err != nil {
 		return "", err
 	}
 	return "Forgot memory " + m.ID + " and invalidated its dependent summaries. " + forgettingScope, nil

@@ -78,6 +78,10 @@ func TestLearningPartialIndexRetryAndForget(t *testing.T) {
 				if len(h.memories()) != 1 {
 					t.Fatal("partial retry resurrected forgotten observation")
 				}
+				ready, err = db.NewMemoryRepository(h.pool).ListByIDs(context.Background(), []string{memories[1].ID})
+				if err != nil || len(ready) != 1 {
+					t.Fatal("forgetting one observation bricked surviving sibling", ready, err)
+				}
 			} else {
 				ready, err = db.NewMemoryRepository(h.pool).ListByIDs(context.Background(), ids)
 				if err != nil || len(ready) != 2 {

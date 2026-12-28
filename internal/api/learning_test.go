@@ -3,10 +3,13 @@ package api
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bdobrica/SecondContext/internal/llm"
+	"github.com/bdobrica/SecondContext/internal/models"
 )
 
 func TestCaptureOccurrenceIdentity(t *testing.T) {
@@ -14,14 +17,101 @@ func TestCaptureOccurrenceIdentity(t *testing.T) {
 	expanded := append(append([]llm.Message{}, first...), llm.Message{Role: "assistant", Content: "Thanks"}, llm.Message{Role: "user", Content: "Alex agreed."})
 	a := suppliedCaptureSources(first, "")
 	b := suppliedCaptureSources(expanded, "")
-	if len(b) != 2 || a[0].Key != b[0].Key || b[0].Key == b[1].Key {
+	if len(a) != 1 || len(b) != 1 || a[0].Key == b[0].Key {
 		t.Fatalf("occurrence identity: %#v %#v", a, b)
 	}
 	if suppliedCaptureSources(first, "another-session")[0].Key == a[0].Key {
 		t.Fatal("sessions collapsed")
 	}
-	if len(suppliedCaptureSources([]llm.Message{{Role: "assistant", Content: "Alex agreed."}, {Role: "tool", Content: "Alex agreed."}}, "")) != 0 {
-		t.Fatal("non-user evidence")
+	// Sliding older turns off the front of a client window must only emit the
+	// latest user turn and keep its key stable across retries after front-trimming.
+	turn3 := []llm.Message{
+		{Role: "user", Content: "Turn 1"}, {Role: "assistant", Content: "Reply 1"},
+		{Role: "user", Content: "Turn 2"}, {Role: "assistant", Content: "Reply 2"},
+		{Role: "user", Content: "Turn 3"},
+	}
+	slidTurn4 := []llm.Message{
+		{Role: "user", Content: "Turn 2"}, {Role: "assistant", Content: "Reply 2"},
+		{Role: "user", Content: "Turn 3"}, {Role: "assistant", Content: "Reply 3"},
+		{Role: "user", Content: "Turn 4"},
+	}
+	trimmedTurn4 := slidTurn4[2:]
+	s3 := suppliedCaptureSources(turn3, "sess-1")
+	s4 := suppliedCaptureSources(slidTurn4, "sess-1")
+	s4Retry := suppliedCaptureSources(trimmedTurn4, "sess-1")
+	if len(s3) != 1 || s3[0].Text != "Turn 3" || len(s4) != 1 || s4[0].Text != "Turn 4" {
+		t.Fatalf("window sliding emitted historical turns: %#v %#v", s3, s4)
+	}
+	if len(s4Retry) != 1 || s4Retry[0].Key != s4[0].Key {
+		t.Fatalf("front-trimmed retry changed latest key: %#v %#v", s4, s4Retry)
+	}
+	for _, nonUserTail := range [][]llm.Message{
+		{{Role: "assistant", Content: "Alex agreed."}, {Role: "tool", Content: "Alex agreed."}},
+		{{Role: "user", Content: "Alex agreed."}, {Role: "assistant", Content: "Calling tool"}, {Role: "tool", Content: "ok"}},
+	} {
+		if len(suppliedCaptureSources(nonUserTail, "")) != 0 {
+			t.Fatalf("non-user tail captured: %#v", nonUserTail)
+		}
+	}
+}
+
+func TestDeriveCorrectedPeople(t *testing.T) {
+	known := []contextPerson{{Name: "Alex Chen", Aliases: []string{"Lex"}}, {Name: "Alex Morgan"}, {Name: "Jordan"}}
+	if got := deriveCorrectedPeople("Jordan prefers async reviews.", []string{"Alex Chen"}, known); !reflect.DeepEqual(got, []string{"Jordan"}) {
+		t.Fatalf("expected Jordan, got %v", got)
+	}
+	if got := deriveCorrectedPeople("Sam prefers async reviews.", []string{"Alex Chen"}, known); len(got) != 0 {
+		t.Fatalf("expected stale Alex Chen dropped, got %v", got)
+	}
+	if got := deriveCorrectedPeople("Alex Morgan prefers detailed reviews.", []string{"Alex Chen"}, known); !reflect.DeepEqual(got, []string{"Alex Morgan"}) {
+		t.Fatalf("expected Alex Morgan, got %v", got)
+	}
+	if got := deriveCorrectedPeople("Alex Chen prefers detailed reviews.", []string{"Alex Chen"}, known); !reflect.DeepEqual(got, []string{"Alex Chen"}) {
+		t.Fatalf("expected Alex Chen retained, got %v", got)
+	}
+}
+
+func TestMemoryQdrantPayloadIncludesConfidenceAndExpiry(t *testing.T) {
+	expires := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	payload := memoryQdrantPayload(models.MemoryItem{
+		ID:           "mem-1",
+		UserID:       "user-1",
+		Summary:      "Alex prefers brief updates.",
+		MemoryType:   "person_preference",
+		People:       []string{"Alex"},
+		Topics:       []string{"review"},
+		Importance:   0.5,
+		Utility:      0.5,
+		BeliefImpact: 0.2,
+		Confidence:   1.0,
+		ExpiresAt:    &expires,
+	})
+	if payload["confidence"] != 1.0 || payload["importance"] != 0.5 || payload["utility"] != 0.5 || payload["belief_impact"] != 0.2 {
+		t.Fatalf("missing numeric payload fields: %#v", payload)
+	}
+	if payload["expires_at"] != "2027-01-02T03:04:05Z" {
+		t.Fatalf("unexpected expires_at encoding: %#v", payload["expires_at"])
+	}
+}
+
+func TestMeetingComparisonTime(t *testing.T) {
+	observed := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	if got, ok := meetingComparisonTime("2020-01-01", observed); !ok || !got.Equal(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("historical meeting date: %v %v", got, ok)
+	}
+	if got, ok := meetingComparisonTime("2026-12-28", observed); !ok || !got.Equal(observed) {
+		t.Fatalf("same-day meeting date should compare up to observed: %v %v", got, ok)
+	}
+	// 2026-12-28T23:30Z is 2026-12-29 08:30 in UTC+9; must not be rejected as future.
+	tokyoMorningUTC := time.Date(2026, 12, 28, 23, 30, 0, 0, time.UTC)
+	if got, ok := meetingComparisonTime("2026-12-29", tokyoMorningUTC); !ok || !got.Equal(tokyoMorningUTC) {
+		t.Fatalf("UTC+ morning meeting rejected: %v %v", got, ok)
+	}
+	if _, ok := meetingComparisonTime("2099-01-01", observed); ok {
+		t.Fatal("future meeting date unexpectedly accepted")
+	}
+	if _, ok := meetingComparisonTime("", observed); ok {
+		t.Fatal("empty meeting date unexpectedly accepted")
 	}
 }
 

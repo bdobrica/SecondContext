@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	memsvc "github.com/bdobrica/SecondContext/internal/memory"
@@ -15,20 +16,44 @@ type plannedObservationRelations struct {
 	Relations  []memsvc.ObservationRelation
 }
 
-func (s *Server) planObservationRelations(ctx context.Context, c learningCapture, observations []memsvc.Observation) ([]plannedObservationRelations, error) {
+// Resolve a date-only meeting_date (YYYY-MM-DD) into an upper-bound comparison
+// instant. Local dates up to UTC+14 are accepted for today's meetings, and same-day
+// meetings compare up to observed (rather than midnight UTC) so earlier same-day
+// conversations and notes can be linked.
+func meetingComparisonTime(meetingDate string, observed time.Time) (time.Time, bool) {
+	at, err := time.Parse("2006-01-02", strings.TrimSpace(meetingDate))
+	if err != nil {
+		return time.Time{}, false
+	}
+	observedUTC := observed.UTC()
+	maxLocalDate := observedUTC.Add(14 * time.Hour).Truncate(24 * time.Hour)
+	if at.After(maxLocalDate) {
+		return time.Time{}, false
+	}
+	endOfDay := at.Add(24 * time.Hour)
+	if endOfDay.After(observedUTC) {
+		return observedUTC, true
+	}
+	return endOfDay, true
+}
+
+func (s *Server) planObservationRelations(ctx context.Context, c learningCapture, observations []memsvc.Observation, skipped map[int]bool) ([]plannedObservationRelations, error) {
 	plans := make([]plannedObservationRelations, len(observations))
 	comparisonTime := c.Observed
 	if c.Kind == "meeting_note" {
-		var meta map[string]string
+		var meta map[string]any
 		_ = json.Unmarshal(c.SourceMetadata, &meta)
-		at, err := time.Parse("2006-01-02", meta["meeting_date"])
+		resolved, ok := meetingComparisonTime(stringFromMap(meta, "meeting_date"), c.Observed)
 		// Unknown/future meeting dates cannot replace existing working claims.
-		if err != nil || at.After(c.Observed) {
+		if !ok {
 			return plans, nil
 		}
-		comparisonTime = at
+		comparisonTime = resolved
 	}
 	for i, o := range observations {
+		if skipped[i] {
+			continue
+		}
 		results, err := retrieval.NewService(s.cfg, s.dbPool, s.llm).Search(ctx, retrieval.SearchParams{Query: o.Summary, ResolvedUserID: c.User, UserExternalID: c.Subject, IncludeExpired: true, IncludeHistorical: true, Limit: 24})
 		if err != nil {
 			return nil, err
