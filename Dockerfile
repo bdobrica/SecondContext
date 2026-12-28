@@ -14,7 +14,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/api ./cmd/a
 
 FROM alpine:3.22
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates \
+    && adduser -D -H -u 10001 secondcontext
 
 WORKDIR /app
 
@@ -22,6 +23,8 @@ COPY --from=builder /out/api /app/api
 COPY --from=builder /out/migrate /app/migrate
 COPY --from=builder /out/historyeval /app/historyeval
 COPY --from=builder /src/migrations/*.sql /app/migrations/
+
+USER secondcontext
 
 EXPOSE 8080
 

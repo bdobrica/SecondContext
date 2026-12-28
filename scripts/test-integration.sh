@@ -31,7 +31,7 @@ echo "==> applying database migrations (dependency failures are fatal)"
 POSTGRES_ENABLED=true go run ./cmd/migrate up
 
 echo "==> running all integration-capable packages with mandatory mode enabled"
-SECOND_CONTEXT_INTEGRATION=1 OUTCOME_INTEGRATION=1 go test -v -count=1 ./... 2>&1 | tee "${TMPDIR:-/tmp}/secondcontext-integration.log"
+SECOND_CONTEXT_INTEGRATION=1 OUTCOME_INTEGRATION=1 go test -v -race -count=1 ./... 2>&1 | tee "${TMPDIR:-/tmp}/secondcontext-integration.log"
 
 if grep -E -- '--- SKIP:' "${TMPDIR:-/tmp}/secondcontext-integration.log"; then
 	echo "error: mandatory integration lane skipped one or more tests" >&2

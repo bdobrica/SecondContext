@@ -8,8 +8,8 @@ run:
 test: test-unit
 
 test-unit:
-	@echo "==> unit tests (-short; dependency-backed integration tests are excluded)"
-	$(GO) test -short ./...
+	@echo "==> unit tests (-short -race; dependency-backed integration tests are excluded)"
+	$(GO) test -short -race ./...
 
 test-integration:
 	@echo "==> mandatory dependency-backed integration tests (verbose; skips are failures)"
@@ -27,7 +27,7 @@ vet:
 verify: fmt-check vet test-unit test-integration
 
 build:
-	$(GO) build ./cmd/api
+	$(GO) build -o bin/api ./cmd/api
 
 docker-up:
 	docker compose up --build

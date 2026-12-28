@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   docker-packaging:
     runs-on: ubuntu-latest
@@ -51,5 +55,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Set up OpenAI Python SDK test environment
+        run: |
+          python3 -m venv /tmp/secondcontext-sdk-venv
+          /tmp/secondcontext-sdk-venv/bin/pip install --no-cache-dir openai==3.48.0
+          echo "SECOND_CONTEXT_CHAT_SDK_PYTHON=/tmp/secondcontext-sdk-venv/bin/python" >> "$GITHUB_ENV"
       - name: Required verification
         run: make verify
