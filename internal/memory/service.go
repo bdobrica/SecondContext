@@ -316,7 +316,13 @@ func (s *Service) resolveUserSession(ctx context.Context, meta RequestMetadata, 
 }
 
 func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
-	resolvedExternalID := firstNonEmpty(externalID, s.cfg.Dev.UserExternalID)
+	resolvedExternalID := strings.TrimSpace(externalID)
+	if resolvedExternalID == "" {
+		if s.cfg.Auth.Enabled {
+			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+		}
+		resolvedExternalID = s.cfg.Dev.UserExternalID
+	}
 	resolvedName := s.cfg.Dev.UserName
 	resolvedEmail := s.cfg.Dev.UserEmail
 	if resolvedExternalID != s.cfg.Dev.UserExternalID {

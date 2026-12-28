@@ -93,15 +93,26 @@ func (r *MemoryRepository) AnnotateObservations(ctx context.Context, memories []
 		return nil
 	}
 	ids := make([]string, len(memories))
+	userSet := make(map[string]struct{}, 1)
+	userIDs := make([]string, 0, 1)
 	for i, m := range memories {
 		ids[i] = m.ID
+		if m.UserID != "" {
+			if _, ok := userSet[m.UserID]; !ok {
+				userSet[m.UserID] = struct{}{}
+				userIDs = append(userIDs, m.UserID)
+			}
+		}
+	}
+	if len(userIDs) == 0 {
+		return nil
 	}
 	rows, err := r.pool.Query(ctx, `SELECT r.prior_id::text,r.newer_id::text,r.kind,r.prior_quote,r.new_quote,r.reason,r.created_at
  FROM ready_observation_relations r
- WHERE (r.prior_id=ANY($1::uuid[]) OR r.newer_id=ANY($1::uuid[]))
+ WHERE r.user_id=ANY($2::uuid[]) AND (r.prior_id=ANY($1::uuid[]) OR r.newer_id=ANY($1::uuid[]))
  AND (r.kind<>'contradiction' OR NOT EXISTS(SELECT 1 FROM ready_observation_relations x
  WHERE x.user_id=r.user_id AND x.prior_id IN(r.prior_id,r.newer_id) AND x.kind IN ('correction','changed_circumstances')))
- ORDER BY r.created_at,r.prior_id,r.newer_id`, ids)
+ ORDER BY r.created_at,r.prior_id,r.newer_id`, ids, userIDs)
 	if err != nil {
 		return err
 	}

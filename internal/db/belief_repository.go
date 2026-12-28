@@ -11,7 +11,7 @@ import (
 )
 
 type BeliefRepository struct {
-	pool *pgxpool.Pool
+	pool HistoryQueries
 }
 
 type SaveBeliefParams struct {
@@ -30,6 +30,10 @@ func NewBeliefRepository(pool *pgxpool.Pool) *BeliefRepository {
 	return &BeliefRepository{pool: pool}
 }
 
+func NewBeliefRepositoryWithQueries(q HistoryQueries) *BeliefRepository {
+	return &BeliefRepository{pool: q}
+}
+
 func (r *BeliefRepository) Save(ctx context.Context, params SaveBeliefParams) (models.Belief, error) {
 	if strings.TrimSpace(params.ID) == "" {
 		return r.insert(ctx, params)
@@ -46,7 +50,7 @@ func (r *BeliefRepository) Save(ctx context.Context, params SaveBeliefParams) (m
 			last_updated_at = $8,
 			metadata = $9::jsonb,
 			updated_at = now()
-		WHERE id = $1::uuid
+		WHERE id = $1::uuid AND user_id = $10::uuid
 		RETURNING id::text, user_id::text, COALESCE(topic_id::text, ''), claim, normalized_claim, stance, confidence,
 			COALESCE(ARRAY(SELECT value::text FROM unnest(evidence_memory_ids) AS value), ARRAY[]::text[]),
 			last_updated_at, metadata, created_at, updated_at
@@ -62,6 +66,7 @@ func (r *BeliefRepository) Save(ctx context.Context, params SaveBeliefParams) (m
 		emptyStringSlice(params.EvidenceMemoryIDs),
 		params.LastUpdatedAt,
 		normalizeJSON(params.Metadata),
+		params.UserID,
 	)
 }
 
@@ -98,6 +103,14 @@ func (r *BeliefRepository) insert(ctx context.Context, params SaveBeliefParams) 
 }
 
 func (r *BeliefRepository) GetByClaimAndTopic(ctx context.Context, userID, claim, topicID string) (models.Belief, error) {
+	return r.getByClaimAndTopic(ctx, userID, claim, topicID, false)
+}
+
+func (r *BeliefRepository) GetByClaimAndTopicForUpdate(ctx context.Context, userID, claim, topicID string) (models.Belief, error) {
+	return r.getByClaimAndTopic(ctx, userID, claim, topicID, true)
+}
+
+func (r *BeliefRepository) getByClaimAndTopic(ctx context.Context, userID, claim, topicID string, forUpdate bool) (models.Belief, error) {
 	query := `
 		SELECT id::text, user_id::text, COALESCE(topic_id::text, ''), claim, normalized_claim, stance, confidence,
 			COALESCE(ARRAY(SELECT value::text FROM unnest(evidence_memory_ids) AS value), ARRAY[]::text[]),
@@ -108,6 +121,9 @@ func (r *BeliefRepository) GetByClaimAndTopic(ctx context.Context, userID, claim
 		ORDER BY updated_at DESC
 		LIMIT 1
 	`
+	if forUpdate {
+		query += " FOR UPDATE"
+	}
 
 	return r.scanOne(ctx, query, userID, normalizeName(claim), strings.TrimSpace(topicID))
 }

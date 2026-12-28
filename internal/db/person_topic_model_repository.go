@@ -10,7 +10,7 @@ import (
 )
 
 type PersonTopicModelRepository struct {
-	pool *pgxpool.Pool
+	pool HistoryQueries
 }
 
 type SavePersonTopicModelParams struct {
@@ -29,6 +29,10 @@ type SavePersonTopicModelParams struct {
 
 func NewPersonTopicModelRepository(pool *pgxpool.Pool) *PersonTopicModelRepository {
 	return &PersonTopicModelRepository{pool: pool}
+}
+
+func NewPersonTopicModelRepositoryWithQueries(q HistoryQueries) *PersonTopicModelRepository {
+	return &PersonTopicModelRepository{pool: q}
 }
 
 func (r *PersonTopicModelRepository) Save(ctx context.Context, params SavePersonTopicModelParams) (models.PersonTopicModel, error) {
@@ -80,6 +84,17 @@ func (r *PersonTopicModelRepository) GetByPersonAndTopic(ctx context.Context, us
 		SELECT id::text, user_id::text, person_id::text, topic_id::text, niceness, readiness, competence, capacity, confidence, evidence_count, last_observed_at, metadata, created_at, updated_at
 		FROM person_topic_models
 		WHERE user_id = $1::uuid AND person_id = $2::uuid AND topic_id = $3::uuid
+	`
+
+	return r.scanOne(ctx, query, userID, personID, topicID)
+}
+
+func (r *PersonTopicModelRepository) GetByPersonAndTopicForUpdate(ctx context.Context, userID, personID, topicID string) (models.PersonTopicModel, error) {
+	query := `
+		SELECT id::text, user_id::text, person_id::text, topic_id::text, niceness, readiness, competence, capacity, confidence, evidence_count, last_observed_at, metadata, created_at, updated_at
+		FROM person_topic_models
+		WHERE user_id = $1::uuid AND person_id = $2::uuid AND topic_id = $3::uuid
+		FOR UPDATE
 	`
 
 	return r.scanOne(ctx, query, userID, personID, topicID)

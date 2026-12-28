@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/bdobrica/SecondContext/internal/canonicaljson"
 	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/llm"
@@ -114,7 +116,7 @@ func (s *Service) CreateOutcome(ctx context.Context, params CreateOutcomeParams)
 	people := mergeStrings(params.People, contextPeople)
 	topics := mergeStrings(params.Topics, contextTopics)
 	predictedOutcome := predictedOutcomeFromPlan(scenarioPlan)
-	idempotencyKey, requestHash := outcomeIdentity(user.ID, params)
+	idempotencyKey, requestHash := outcomeIdentity(user.ID, firstNonEmpty(assistantMessage.ID, params.AssistantMessageID), params)
 	if strings.TrimSpace(params.IdempotencyKey) != "" {
 		idempotencyKey = strings.TrimSpace(params.IdempotencyKey)
 	}
@@ -130,6 +132,27 @@ func (s *Service) CreateOutcome(ctx context.Context, params CreateOutcomeParams)
 	var analysis Analysis
 	if existingErr == nil {
 		analysis = analysisFromMetadata(outcome.Metadata)
+		if outcome.ProcessingStatus == "completed" {
+			var existingMemory models.MemoryItem
+			if strings.TrimSpace(outcome.MemoryID) != "" {
+				loaded, memErr := db.NewMemoryRepository(s.pool).GetByID(ctx, outcome.MemoryID)
+				if memErr == nil && loaded.UserID == user.ID {
+					existingMemory = loaded
+				} else if memErr != nil && !errors.Is(memErr, pgx.ErrNoRows) {
+					return Result{}, memErr
+				}
+			}
+			// Never re-ingest a previously completed outcome (including when its
+			// memory was explicitly forgotten by the user).
+			return Result{
+				Outcome:          outcome,
+				Memory:           existingMemory,
+				Analysis:         analysis,
+				ScenarioPlan:     scenarioPlan,
+				AssistantMessage: assistantMessage,
+				Session:          session,
+			}, nil
+		}
 		if analysis.Summary == "" {
 			return Result{}, fmt.Errorf("stored outcome %s has no recoverable analysis", outcome.ID)
 		}
@@ -172,7 +195,7 @@ func (s *Service) CreateOutcome(ctx context.Context, params CreateOutcomeParams)
 			return Result{}, err
 		}
 		if err = s.inject("outcome_inserted"); err != nil {
-			_ = outcomes.UpdateProcessing(ctx, outcome.ID, "failed", "outcome_inserted", err.Error(), "")
+			recordOutcomeFailure(ctx, outcomes, outcome.ID, "outcome_inserted", err.Error(), "")
 			return Result{}, err
 		}
 		if outcome.RequestHash != requestHash {
@@ -212,7 +235,7 @@ func (s *Service) CreateOutcome(ctx context.Context, params CreateOutcomeParams)
 		},
 	})
 	if err != nil {
-		_ = outcomes.UpdateProcessing(ctx, outcome.ID, "failed", "memory", err.Error(), "")
+		recordOutcomeFailure(ctx, outcomes, outcome.ID, "memory", err.Error(), "")
 		return Result{}, err
 	}
 
@@ -221,7 +244,7 @@ func (s *Service) CreateOutcome(ctx context.Context, params CreateOutcomeParams)
 	}
 	graphEdges, err := s.createGraphEdges(ctx, user.ID, analysis.GraphEdges, memory.ID, outcome.ID)
 	if err != nil {
-		_ = outcomes.UpdateProcessing(ctx, outcome.ID, "failed", "graph_edges", err.Error(), memory.ID)
+		recordOutcomeFailure(ctx, outcomes, outcome.ID, "graph_edges", err.Error(), memory.ID)
 		return Result{}, err
 	}
 
@@ -318,7 +341,13 @@ func parseAnalysis(raw string) (Analysis, error) {
 	return analysis, nil
 }
 
-func outcomeIdentity(userID string, params CreateOutcomeParams) (string, string) {
+func recordOutcomeFailure(ctx context.Context, repo *db.InteractionOutcomeRepository, outcomeID, stage, errText, memoryID string) {
+	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = repo.UpdateProcessing(failCtx, outcomeID, "failed", stage, errText, memoryID)
+}
+
+func outcomeIdentity(userID, assistantMessageID string, params CreateOutcomeParams) (string, string) {
 	payload := struct {
 		UserID             string         `json:"user_id"`
 		SessionID          string         `json:"session_id"`
@@ -329,11 +358,14 @@ func outcomeIdentity(userID string, params CreateOutcomeParams) (string, string)
 		Topics             []string       `json:"topics"`
 		Metadata           map[string]any `json:"metadata,omitempty"`
 	}{
-		UserID: userID, SessionID: strings.TrimSpace(params.SessionID), AssistantMessageID: strings.TrimSpace(params.AssistantMessageID),
+		UserID: userID, SessionID: strings.TrimSpace(params.SessionID), AssistantMessageID: strings.TrimSpace(assistantMessageID),
 		RawText: strings.TrimSpace(params.RawText), Goal: strings.TrimSpace(params.Goal),
 		People: uniqueStrings(params.People), Topics: uniqueStrings(params.Topics), Metadata: params.Metadata,
 	}
 	encoded, _ := json.Marshal(payload)
+	if canonical, err := canonicaljson.Canonicalize(encoded); err == nil {
+		encoded = canonical
+	}
 	sum := sha256.Sum256(encoded)
 	hash := fmt.Sprintf("%x", sum[:])
 	return "derived:" + hash, hash
@@ -350,22 +382,17 @@ func analysisFromMetadata(raw json.RawMessage) Analysis {
 }
 
 func (s *Service) resolveContext(ctx context.Context, params CreateOutcomeParams) (models.User, models.Session, models.Message, *scenarios.Plan, string, []string, []string, error) {
-	users := db.NewUserRepository(s.pool)
 	sessions := db.NewSessionRepository(s.pool)
 	messages := db.NewMessageRepository(s.pool)
 
-	var expectedUser models.User
-	var err error
-	if strings.TrimSpace(params.UserExternalID) != "" {
-		expectedUser, err = s.resolveUser(ctx, params.UserExternalID)
-		if err != nil {
-			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
-		}
+	expectedUser, err := s.resolveUser(ctx, params.UserExternalID)
+	if err != nil {
+		return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
 	}
 
 	var assistantMessage models.Message
 	var session models.Session
-	var user models.User
+	user := expectedUser
 
 	if strings.TrimSpace(params.AssistantMessageID) != "" {
 		assistantMessage, err = messages.GetByID(ctx, params.AssistantMessageID)
@@ -375,11 +402,7 @@ func (s *Service) resolveContext(ctx context.Context, params CreateOutcomeParams
 			}
 			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
 		}
-		user, err = users.GetByID(ctx, assistantMessage.UserID)
-		if err != nil {
-			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
-		}
-		if strings.TrimSpace(expectedUser.ID) != "" && user.ID != expectedUser.ID {
+		if assistantMessage.UserID != expectedUser.ID {
 			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, &Error{StatusCode: http.StatusNotFound, Message: "assistant message not found", Type: "invalid_request_error", Code: "assistant_message_not_found", Param: "assistant_message_id"}
 		}
 		if strings.TrimSpace(assistantMessage.SessionID) != "" {
@@ -398,23 +421,8 @@ func (s *Service) resolveContext(ctx context.Context, params CreateOutcomeParams
 			}
 			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
 		}
-		user, err = users.GetByID(ctx, session.UserID)
-		if err != nil {
-			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
-		}
-		if strings.TrimSpace(expectedUser.ID) != "" && user.ID != expectedUser.ID {
+		if session.UserID != expectedUser.ID {
 			return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, &Error{StatusCode: http.StatusNotFound, Message: "session not found", Type: "invalid_request_error", Code: "session_not_found", Param: "session_id"}
-		}
-	}
-
-	if strings.TrimSpace(user.ID) == "" {
-		if strings.TrimSpace(expectedUser.ID) != "" {
-			user = expectedUser
-		} else {
-			user, err = s.resolveUser(ctx, params.UserExternalID)
-			if err != nil {
-				return models.User{}, models.Session{}, models.Message{}, nil, "", nil, nil, err
-			}
 		}
 	}
 
@@ -586,6 +594,9 @@ func encodeMetadata(values map[string]any) json.RawMessage {
 func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
+		if s.cfg.Auth.Enabled {
+			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
 	resolvedName := s.cfg.Dev.UserName

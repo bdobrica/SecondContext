@@ -101,7 +101,6 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 
 	peopleRepo := db.NewPersonRepository(s.pool)
 	topicRepo := db.NewTopicRepository(s.pool)
-	modelsRepo := db.NewPersonTopicModelRepository(s.pool)
 
 	for _, pair := range observation.Pairs {
 		personName, personAliases, ok := resolveCandidate(pair.PersonName, pair.PersonAliases, memory.People)
@@ -122,8 +121,14 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 			return err
 		}
 
-		existing, err := modelsRepo.GetByPersonAndTopic(ctx, memory.UserID, person.ID, topic.ID)
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		modelsRepo := db.NewPersonTopicModelRepositoryWithQueries(tx)
+		existing, err := modelsRepo.GetByPersonAndTopicForUpdate(ctx, memory.UserID, person.ID, topic.ID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
 			return err
 		}
 
@@ -141,6 +146,10 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 			LastObservedAt: merged.LastObservedAt,
 			Metadata:       merged.Metadata,
 		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
 	}
@@ -240,13 +249,16 @@ func (s *Service) UpdatePersonModel(ctx context.Context, personID string, params
 
 	peopleRepo := db.NewPersonRepository(s.pool)
 	topicRepo := db.NewTopicRepository(s.pool)
-	modelsRepo := db.NewPersonTopicModelRepository(s.pool)
 
 	person, err := peopleRepo.GetByID(ctx, personID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PersonProfile{}, &Error{StatusCode: http.StatusNotFound, Message: "person not found", Type: "invalid_request_error", Code: "person_not_found", Param: "personID"}
 		}
+		return PersonProfile{}, err
+	}
+
+	if err := s.validateOwnedEvidenceMemoryIDs(ctx, person.UserID, params.EvidenceMemoryIDs); err != nil {
 		return PersonProfile{}, err
 	}
 
@@ -279,8 +291,14 @@ func (s *Service) UpdatePersonModel(ctx context.Context, personID string, params
 		}
 	}
 
-	existing, err := modelsRepo.GetByPersonAndTopic(ctx, person.UserID, person.ID, topic.ID)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PersonProfile{}, err
+	}
+	modelsRepo := db.NewPersonTopicModelRepositoryWithQueries(tx)
+	existing, err := modelsRepo.GetByPersonAndTopicForUpdate(ctx, person.UserID, person.ID, topic.ID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		_ = tx.Rollback(ctx)
 		return PersonProfile{}, err
 	}
 
@@ -318,10 +336,30 @@ func (s *Service) UpdatePersonModel(ctx context.Context, personID string, params
 		LastObservedAt: merged.LastObservedAt,
 		Metadata:       merged.Metadata,
 	}); err != nil {
+		_ = tx.Rollback(ctx)
+		return PersonProfile{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return PersonProfile{}, err
 	}
 
 	return s.loadProfile(ctx, person, topic.ID, "")
+}
+
+func (s *Service) validateOwnedEvidenceMemoryIDs(ctx context.Context, userID string, ids []string) error {
+	cleaned := uniqueStrings(ids)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	var ownedCount int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM memory_items WHERE user_id = $1::uuid AND id = ANY($2::uuid[])`, userID, cleaned).Scan(&ownedCount)
+	if err != nil {
+		return &Error{StatusCode: http.StatusBadRequest, Message: "evidence_memory_ids must contain valid memory UUIDs owned by the subject", Type: "invalid_request_error", Code: "invalid_evidence_memory_ids", Param: "evidence_memory_ids"}
+	}
+	if ownedCount != len(cleaned) {
+		return &Error{StatusCode: http.StatusBadRequest, Message: "evidence_memory_ids must reference memories owned by the subject", Type: "invalid_request_error", Code: "invalid_evidence_memory_ids", Param: "evidence_memory_ids"}
+	}
+	return nil
 }
 
 func (s *Service) loadProfile(ctx context.Context, person models.Person, topicID, topicName string) (PersonProfile, error) {
@@ -433,6 +471,9 @@ func parseObservation(raw string) (updateObservation, error) {
 func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
+		if s.cfg.Auth.Enabled {
+			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
 	resolvedName := s.cfg.Dev.UserName

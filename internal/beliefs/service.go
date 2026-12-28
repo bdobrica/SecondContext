@@ -89,7 +89,6 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 		return nil
 	}
 
-	beliefsRepo := db.NewBeliefRepository(s.pool)
 	topicRepo := db.NewTopicRepository(s.pool)
 	now := time.Now().UTC()
 
@@ -104,8 +103,14 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 			topicID = topic.ID
 		}
 
-		existing, err := beliefsRepo.GetByClaimAndTopic(ctx, memory.UserID, item.Claim, topicID)
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		beliefsRepo := db.NewBeliefRepositoryWithQueries(tx)
+		existing, err := beliefsRepo.GetByClaimAndTopicForUpdate(ctx, memory.UserID, item.Claim, topicID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
 			return err
 		}
 
@@ -121,6 +126,10 @@ func (s *Service) ObserveMemory(ctx context.Context, memory models.MemoryItem) e
 			LastUpdatedAt:     merged.LastUpdatedAt,
 			Metadata:          merged.Metadata,
 		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
 	}
@@ -456,6 +465,9 @@ func stanceSummary(stance string) string {
 func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
+		if s.cfg.Auth.Enabled {
+			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
 	resolvedName := s.cfg.Dev.UserName
