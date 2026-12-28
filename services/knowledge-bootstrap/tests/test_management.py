@@ -198,27 +198,53 @@ def test_concurrent_delete_is_idempotent(client, cleanup_backend):
 def test_delete_cleans_previous_collection_and_handles_arbitrary_metadata(
     client, sessions, cleanup_backend
 ):
+    # Caller metadata cannot inject reserved internal keys or exceed the metadata cap.
+    assert (
+        client.post(
+            "/v1/sources",
+            json={
+                "kind": "text",
+                "text": "Keep me.",
+                "metadata_json": {"index": {"collection": "../escape"}},
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/v1/sources",
+            json={"kind": "text", "text": "Keep me.", "metadata_json": {"blob": "x" * 20_000}},
+        ).status_code
+        == 422
+    )
     source_id = client.post("/v1/sources", json={"kind": "text", "text": "Keep me."}).json()[
         "source"
     ]["id"]
     with sessions.begin() as session:
         source = session.get(Source, UUID(source_id))
-        source.metadata_json = {"index": {"collection": "previous_collection"}}
+        source.metadata_json = {
+            "index": {
+                "collection": "previous_collection",
+                "collections": ["older_collection", "previous_collection"],
+            }
+        }
     assert client.delete("/v1/sources/" + source_id).status_code == 204
     assert {collection for collection, _ in cleanup_backend.calls} == {
         "knowledge_chunks",
         "previous_collection",
+        "older_collection",
     }
     for projection, expected in (
-        ("arbitrary caller metadata", 204),
+        ("arbitrary persisted metadata", 204),
         ({"collection": "../escape"}, 503),
         ({"collection": ["invalid type"]}, 503),
         ({"collection": []}, 204),
+        ({"collections": "not-a-list"}, 503),
     ):
-        data = client.post(
-            "/v1/sources",
-            json={"kind": "text", "text": "Keep me.", "metadata_json": {"index": projection}},
-        ).json()
+        data = client.post("/v1/sources", json={"kind": "text", "text": "Keep me."}).json()
+        with sessions.begin() as session:
+            source = session.get(Source, UUID(data["source"]["id"]))
+            source.metadata_json = {"index": projection}
         response = client.delete("/v1/sources/" + data["source"]["id"])
         assert response.status_code == expected
 

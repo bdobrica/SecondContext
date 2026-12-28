@@ -3,7 +3,9 @@
 import hashlib
 import json
 import logging
-from threading import Event
+from dataclasses import dataclass
+from threading import Event, Lock
+from uuid import UUID
 
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,159 +32,308 @@ MIME_TYPES = {
     **BINARY_MIME_TYPES,
 }
 
+_INFLIGHT_INGEST_LOCK = Lock()
+_INFLIGHT_INGEST: set[UUID] = set()
+
+
+@dataclass(frozen=True)
+class _IngestClaim:
+    source_id: UUID
+    job_id: UUID
+    owner_id: str
+    kind: SourceKind
+    name: str
+    source_uri: str | None
+    content_type: str | None
+    format: str | None
+    config_json: dict
+    input_text: str | None
+    input_bytes: bytes | None
+    existing_fingerprint: str | None
+
+
+def _claim_next_ingest(sessions: sessionmaker, settings: Settings) -> _IngestClaim | None:
+    """Snapshot a claimable source/job without holding DB connections across slow I/O."""
+    skipped: set[UUID] = set()
+    while True:
+        with _INFLIGHT_INGEST_LOCK:
+            excluded = _INFLIGHT_INGEST | skipped
+        with sessions() as session:
+            query = (
+                select(Source)
+                .join(
+                    IngestionJob,
+                    (IngestionJob.source_id == Source.id)
+                    & (IngestionJob.owner_id == Source.owner_id),
+                )
+                .where(
+                    or_(
+                        (Source.kind.in_((SourceKind.TEXT, SourceKind.FILE)))
+                        & (or_(Source.input_text.is_not(None), Source.input_bytes.is_not(None)))
+                        & (IngestionJob.status.in_(PARSE_STATES))
+                        & (IngestionJob.documents_found <= 1)
+                        & (IngestionJob.documents_processed <= 1),
+                        (Source.kind == SourceKind.URL)
+                        & (IngestionJob.status.in_(WEB_STATES))
+                        & (IngestionJob.documents_found == 0)
+                        & (IngestionJob.documents_processed == 0),
+                    ),
+                    IngestionJob.chunks_created == 0,
+                    Source.owner_id.in_(settings.auth_tokens),
+                )
+            )
+            if excluded:
+                query = query.where(Source.id.not_in(excluded))
+            source = session.scalar(query.order_by(IngestionJob.created_at, IngestionJob.id).limit(1))
+            if source is None:
+                return None
+            job = session.scalar(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.source_id == source.id,
+                    IngestionJob.owner_id == source.owner_id,
+                    IngestionJob.status.in_(
+                        WEB_STATES if source.kind == SourceKind.URL else PARSE_STATES
+                    ),
+                )
+                .order_by(IngestionJob.created_at, IngestionJob.id)
+                .limit(1)
+            )
+            if job is None:
+                skipped.add(source.id)
+                continue
+            existing_fingerprint = None
+            if source.kind != SourceKind.URL:
+                uri = f"urn:knowledge:source:{source.id}"
+                document = session.scalar(
+                    select(Document).where(Document.source_id == source.id, Document.uri == uri)
+                )
+                if document is not None:
+                    existing_fingerprint = (document.metadata_json or {}).get("input_fingerprint")
+            claim = _IngestClaim(
+                source_id=source.id,
+                job_id=job.id,
+                owner_id=source.owner_id,
+                kind=source.kind,
+                name=source.name,
+                source_uri=source.source_uri,
+                content_type=source.content_type,
+                format=source.format,
+                config_json=dict(source.config_json or {}),
+                input_text=source.input_text,
+                input_bytes=source.input_bytes,
+                existing_fingerprint=existing_fingerprint,
+            )
+        with _INFLIGHT_INGEST_LOCK:
+            if claim.source_id in _INFLIGHT_INGEST:
+                skipped.add(claim.source_id)
+                continue
+            _INFLIGHT_INGEST.add(claim.source_id)
+            return claim
+
 
 def process_next(sessions: sessionmaker, settings: Settings) -> bool:
-    """Claim and parse one input atomically. A crash rolls back to a claimable job.
+    """Claim, parse outside DB locks, then commit atomically. A crash leaves jobs claimable.
 
-    Source locks precede job locks, matching refresh/transition. SKIP LOCKED allows
-    multiple API processes to poll without duplicate parsing or a separate queue.
-    Local parsing and website crawling run in bounded disposable processes. URL
-    work holds the source lock for at most the configured crawl time plus startup.
-    Network/DB crashes leave the original pending job claimable on restart.
+    Releasing the DB connection during external web crawls and binary parser subprocesses
+    prevents slow jobs from exhausting the small SQLAlchemy connection pool or tripping
+    Postgres lock_timeout on concurrent deletes, refreshes, and readiness checks.
     """
+    claim = _claim_next_ingest(sessions, settings)
+    if claim is None:
+        return False
+    try:
+        if claim.kind == SourceKind.URL:
+            return _process_website_claim(sessions, claim, settings)
+        return _process_document_claim(sessions, claim, settings)
+    finally:
+        with _INFLIGHT_INGEST_LOCK:
+            _INFLIGHT_INGEST.discard(claim.source_id)
+
+
+def _process_document_claim(sessions: sessionmaker, claim: _IngestClaim, settings: Settings) -> bool:
+    selected_format = claim.format
+    if claim.input_bytes is None:
+        selected_format = selected_format or detect_format(claim.input_text)
+    input_hash = hashlib.sha256(
+        claim.input_bytes if claim.input_bytes is not None else claim.input_text.encode()
+    ).hexdigest()
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "version": 1,
+                "input_hash": input_hash,
+                "format": selected_format,
+                "name": claim.name,
+                "config": claim.config_json,
+                "limits": {
+                    key: value
+                    for key, value in settings.model_dump().items()
+                    if key.startswith(("max_", "min_pdf_", "parser_"))
+                },
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+    reused = claim.existing_fingerprint == fingerprint
+    parsed = None
+    parse_error: ParseError | None = None
+    if not reused:
+        try:
+            if claim.input_bytes is not None:
+                parsed = parse_binary(claim.input_bytes, selected_format, settings)
+            else:
+                text = normalize_input(claim.input_text, settings)
+                selected_format = selected_format or detect_format(text)
+                parsed = parse_text(text, selected_format, settings)
+        except ParseError as exc:
+            parse_error = exc
+
     with sessions.begin() as session:
         source = session.scalar(
             select(Source)
-            .join(
-                IngestionJob,
-                (IngestionJob.source_id == Source.id) & (IngestionJob.owner_id == Source.owner_id),
-            )
-            .where(
-                or_(
-                    (Source.kind.in_((SourceKind.TEXT, SourceKind.FILE)))
-                    & (or_(Source.input_text.is_not(None), Source.input_bytes.is_not(None)))
-                    & (IngestionJob.status.in_(PARSE_STATES))
-                    & (IngestionJob.documents_found <= 1)
-                    & (IngestionJob.documents_processed <= 1),
-                    (Source.kind == SourceKind.URL)
-                    & (IngestionJob.status.in_(WEB_STATES))
-                    & (IngestionJob.documents_found == 0)
-                    & (IngestionJob.documents_processed == 0),
-                ),
-                IngestionJob.chunks_created == 0,
-                Source.owner_id.in_(settings.auth_tokens),
-            )
-            .order_by(IngestionJob.created_at, IngestionJob.id)
-            .with_for_update(of=Source, skip_locked=True)
-            .limit(1)
+            .where(Source.id == claim.source_id, Source.owner_id == claim.owner_id)
+            .with_for_update()
         )
         if source is None:
-            return False
+            return True
         job = session.scalar(
             select(IngestionJob)
             .where(
+                IngestionJob.id == claim.job_id,
                 IngestionJob.source_id == source.id,
                 IngestionJob.owner_id == source.owner_id,
-                IngestionJob.status.in_(
-                    WEB_STATES if source.kind == SourceKind.URL else PARSE_STATES
-                ),
+                IngestionJob.status.in_(PARSE_STATES),
             )
             .with_for_update()
         )
-        # A waiting source lock can observe a job completed by an operator.
         if job is None:
-            return False
-        if source.kind == SourceKind.URL:
-            process_website(session, source, job, settings)
-            session.flush()
             return True
         apply_transition(source, job, JobTransition(status=Stage.PARSING, documents_found=1))
-        if source.input_bytes is None:
-            source.format = source.format or detect_format(source.input_text)
+        if source.input_bytes is None and selected_format:
+            source.format = source.format or selected_format
         uri = f"urn:knowledge:source:{source.id}"
         document = session.scalar(
             select(Document).where(Document.source_id == source.id, Document.uri == uri)
         )
-        input_hash = hashlib.sha256(
-            source.input_bytes if source.input_bytes is not None else source.input_text.encode()
-        ).hexdigest()
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                {
-                    "version": 1,
-                    "input_hash": input_hash,
-                    "format": source.format,
-                    "name": source.name,
-                    "config": source.config_json,
-                    "limits": {
-                        key: value
-                        for key, value in settings.model_dump().items()
-                        if key.startswith(("max_", "min_pdf_", "parser_"))
-                    },
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
-        if document is not None and document.metadata_json.get("input_fingerprint") == fingerprint:
+        if reused and document is not None and document.metadata_json.get("input_fingerprint") == fingerprint:
             source.content_hash = input_hash
             apply_transition(
                 source,
                 job,
                 JobTransition(status=Stage.CHUNKING, documents_found=1, documents_processed=1),
             )
+            session.flush()
             return True
-        try:
-            if source.input_bytes is not None:
-                parsed = parse_binary(source.input_bytes, source.format, settings)
-            else:
-                text = normalize_input(source.input_text, settings)
-                source.format = source.format or detect_format(text)
-                parsed = parse_text(text, source.format, settings)
-        except ParseError as exc:
+        if parse_error is not None:
             apply_transition(
                 source,
                 job,
-                JobTransition(status=Stage.FAILED, error_code=exc.code, error_detail=exc.detail),
+                JobTransition(
+                    status=Stage.FAILED,
+                    error_code=parse_error.code,
+                    error_detail=parse_error.detail,
+                ),
             )
             logger.info(
-                "document parsing failed", extra={"job_id": str(job.id), "error_code": exc.code}
+                "document parsing failed",
+                extra={"job_id": str(job.id), "error_code": parse_error.code},
             )
-        else:
-            # The source UUID is the stable document URI; filenames are metadata, never paths.
-            uri = f"urn:knowledge:source:{source.id}"
-            document = session.scalar(
-                select(Document).where(
-                    Document.owner_id == source.owner_id,
-                    Document.source_id == source.id,
-                    Document.uri == uri,
+            session.flush()
+            return True
+        if parsed is None:
+            # Rare fallback if the cached document was removed between claim and commit.
+            try:
+                if source.input_bytes is not None:
+                    parsed = parse_binary(source.input_bytes, source.format, settings)
+                else:
+                    text = normalize_input(source.input_text, settings)
+                    source.format = source.format or detect_format(text)
+                    parsed = parse_text(text, source.format, settings)
+            except ParseError as exc:
+                apply_transition(
+                    source,
+                    job,
+                    JobTransition(
+                        status=Stage.FAILED, error_code=exc.code, error_detail=exc.detail
+                    ),
                 )
-            )
-            if document is None:
-                document = Document(owner_id=source.owner_id, source_id=source.id, uri=uri)
-                session.add(document)
-            document.title = (
-                source.name if source.name != "Untitled" else parsed.title or source.name
-            )
-            document.format = parsed.format
-            document.mime_type = MIME_TYPES[parsed.format]
-            document.raw_content_or_ref = uri  # Original text/bytes remain on the source.
-            document.text_content = parsed.text
-            document.content_hash = parsed.content_hash
-            parsed.title, parsed.uri = document.title, uri
-            document.metadata_json = {
-                **(document.metadata_json or {}),
-                **parsed.metadata(),
-                "input_fingerprint": fingerprint,
-                "source_uri": source.source_uri,
-                "declared_content_type": source.content_type,
-            }
-            source.format = parsed.format
-            source.content_hash = input_hash
-            source.metadata_json = {**source.metadata_json, "chunks_current": False}
-            apply_transition(
-                source,
-                job,
-                JobTransition(status=Stage.CHUNKING, documents_found=1, documents_processed=1),
-            )
-            logger.info("document parsed", extra={"job_id": str(job.id), "format": parsed.format})
+                session.flush()
+                return True
+        # The source UUID is the stable document URI; filenames are metadata, never paths.
+        if document is None:
+            document = Document(owner_id=source.owner_id, source_id=source.id, uri=uri)
+            session.add(document)
+        document.title = (
+            source.name if source.name != "Untitled" else parsed.title or source.name
+        )
+        document.format = parsed.format
+        document.mime_type = MIME_TYPES[parsed.format]
+        document.raw_content_or_ref = uri  # Original text/bytes remain on the source.
+        document.text_content = parsed.text
+        document.content_hash = parsed.content_hash
+        parsed.title, parsed.uri = document.title, uri
+        document.metadata_json = {
+            **(document.metadata_json or {}),
+            **parsed.metadata(),
+            "input_fingerprint": fingerprint,
+            "source_uri": source.source_uri,
+            "declared_content_type": source.content_type,
+        }
+        source.format = parsed.format
+        source.content_hash = input_hash
+        source.metadata_json = {**source.metadata_json, "chunks_current": False}
+        apply_transition(
+            source,
+            job,
+            JobTransition(status=Stage.CHUNKING, documents_found=1, documents_processed=1),
+        )
+        logger.info("document parsed", extra={"job_id": str(job.id), "format": parsed.format})
         session.flush()
     return True
 
 
-def process_website(session, source: Source, job: IngestionJob, settings: Settings) -> None:
+def _process_website_claim(sessions: sessionmaker, claim: _IngestClaim, settings: Settings) -> bool:
+    result = None
+    crawl_error: ParseError | None = None
+    try:
+        result = ingest_website(claim.source_uri, claim.config_json, settings)
+    except ParseError as exc:
+        crawl_error = exc
+
+    with sessions.begin() as session:
+        source = session.scalar(
+            select(Source)
+            .where(Source.id == claim.source_id, Source.owner_id == claim.owner_id)
+            .with_for_update()
+        )
+        if source is None:
+            return True
+        job = session.scalar(
+            select(IngestionJob)
+            .where(
+                IngestionJob.id == claim.job_id,
+                IngestionJob.source_id == source.id,
+                IngestionJob.owner_id == source.owner_id,
+                IngestionJob.status.in_(WEB_STATES),
+            )
+            .with_for_update()
+        )
+        if job is None:
+            return True
+        _commit_website_result(session, source, job, settings, result, crawl_error)
+        session.flush()
+    return True
+
+
+def _commit_website_result(
+    session, source: Source, job: IngestionJob, settings: Settings, result, crawl_error: ParseError | None
+) -> None:
     apply_transition(source, job, JobTransition(status=Stage.FETCHING))
     try:
-        result = ingest_website(source.source_uri, source.config_json, settings)
+        if crawl_error is not None:
+            raise crawl_error
         observed = {doc.extra_metadata["final_url"] for doc in result.documents}
         complete = (
             result.metadata.get("frontier_complete") is True
@@ -301,14 +452,28 @@ def process_website(session, source: Source, job: IngestionJob, settings: Settin
     )
 
 
+def process_website(session, source: Source, job: IngestionJob, settings: Settings) -> None:
+    result = None
+    crawl_error: ParseError | None = None
+    try:
+        result = ingest_website(source.source_uri, source.config_json, settings)
+    except ParseError as exc:
+        crawl_error = exc
+    _commit_website_result(session, source, job, settings, result, crawl_error)
+
+
 def run_worker(sessions: sessionmaker, settings: Settings, stop: Event) -> None:
     while not stop.is_set():
         try:
-            if (
-                process_next(sessions, settings)
-                or process_chunk_next(sessions, settings)
-                or process_index_next(sessions, settings)
-            ):
+            # Round-robin across all three stages so queued parses/crawls cannot
+            # starve chunking or indexing of already-parsed sources.
+            worked = False
+            for step in (process_next, process_chunk_next, process_index_next):
+                if stop.is_set():
+                    break
+                if step(sessions, settings):
+                    worked = True
+            if worked:
                 continue
         except SQLAlchemyError as exc:
             # The transaction rolled back. Retry durably on the next poll, without logging input.

@@ -92,9 +92,17 @@ def delete_source(
         try:
             collections = {settings.qdrant_collection}
             projection = source.metadata_json.get("index")
-            if isinstance(projection, dict) and projection.get("collection"):
-                collections.add(projection["collection"])
-            # Include a previous collection on this endpoint if configuration was changed.
+            if isinstance(projection, dict):
+                if projection.get("collection"):
+                    collections.add(projection["collection"])
+                extra = projection.get("collections")
+                if isinstance(extra, list):
+                    for item in extra:
+                        if item:
+                            collections.add(item)
+                elif extra is not None:
+                    raise ValueError("invalid collections list")
+            # Include all previous collections on this endpoint if configuration was rotated.
             for collection in sorted(collections):
                 config = settings.model_copy(update={"qdrant_collection": collection})
                 # Validate persisted collection names before constructing backend URLs.
