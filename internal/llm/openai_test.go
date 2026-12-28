@@ -139,3 +139,32 @@ func writeTestJSON(w http.ResponseWriter, statusCode int, value any) {
 		panic(err)
 	}
 }
+
+func TestOpenAIClientRefusesRedirects(t *testing.T) {
+	redirected := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected = true
+		writeTestJSON(w, http.StatusOK, map[string]any{})
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	client := NewOpenAIClient(config.OpenAIConfig{
+		BaseURL:        redirector.URL,
+		APIKey:         "secret-openai-key",
+		RequestTimeout: time.Second,
+	})
+	if _, err := client.Generate(context.Background(), GenerateRequest{Model: "gpt-4.1-mini", Messages: []Message{{Role: "user", Content: "hi"}}}); err == nil {
+		t.Fatal("expected redirect on Generate to fail")
+	}
+	if _, err := client.Embed(context.Background(), EmbedRequest{Model: "text-embedding-3-small", Input: "hi"}); err == nil {
+		t.Fatal("expected redirect on Embed to fail")
+	}
+	if redirected {
+		t.Fatal("OpenAIClient followed a redirect with credentials")
+	}
+}

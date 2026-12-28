@@ -57,11 +57,17 @@ type openAIEmbeddingsResponse struct {
 }
 
 func NewOpenAIClient(cfg config.OpenAIConfig) *OpenAIClient {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	return &OpenAIClient{
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
 		apiKey:  strings.TrimSpace(cfg.APIKey),
 		httpClient: &http.Client{
-			Timeout: cfg.RequestTimeout,
+			Timeout:   cfg.RequestTimeout,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }

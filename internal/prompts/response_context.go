@@ -107,7 +107,7 @@ func buildIntentSection(packet *ContextPacket) string {
 	if packet.InterpretationStatus == "identity_unavailable" {
 		text += "\nPersonal identity lookup is unavailable. Do not attribute remembered observations to a person."
 	} else if packet.IdentityUncertain {
-		text += "\nIdentity is unresolved. Ask for clarification before attributing personal observations or tailoring advice to a particular person. Do not choose among ambiguous people: " + strings.Join(packet.AmbiguousPeople, ", ")
+		text += "\nIdentity is unresolved. Ask for clarification before attributing personal observations or tailoring advice to a particular person. Do not choose among ambiguous people: " + strings.Join(sanitizePromptList(packet.AmbiguousPeople), ", ")
 	}
 	return strings.TrimSpace(text)
 }
@@ -131,12 +131,38 @@ Use the retrieved context packet to improve relevance, but keep the answer direc
 	}
 }
 
+func sanitizePromptField(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value))
+	for _, r := range value {
+		switch {
+		case r == '|':
+			builder.WriteByte('/')
+		case r < 0x20 || r == 0x7f:
+			builder.WriteByte(' ')
+		default:
+			builder.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(builder.String()), " ")
+}
+
+func sanitizePromptList(values []string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if cleaned := sanitizePromptField(value); cleaned != "" {
+			result = append(result, cleaned)
+		}
+	}
+	return result
+}
+
 func buildGoalSection(packet *ContextPacket) string {
-	goal := strings.TrimSpace(packet.Goal)
+	goal := sanitizePromptField(packet.Goal)
 	if goal == "" {
 		goal = "No explicit interaction goal was provided."
 	}
-	query := strings.TrimSpace(packet.Query)
+	query := sanitizePromptField(packet.Query)
 	if query == "" {
 		return "Interaction goal:\n- " + goal
 	}
@@ -154,21 +180,41 @@ func buildMemorySection(packet *ContextPacket) string {
 
 	lines := make([]string, 0, len(packet.MemoryContext)+1)
 	for _, memory := range packet.MemoryContext {
-		line := fmt.Sprintf("- [%d] %s | type=%s | people=%s | topics=%s | confidence=%.2f | final=%.2f | retrieval=%.2f | recency=%.2f | goal=%.2f", memory.Rank, memory.Summary, memory.Type, joinOrNone(memory.People), joinOrNone(memory.Topics), memory.Confidence, memory.Scores.Final, memory.Scores.Retrieval, memory.Scores.Recency, memory.Scores.GoalRelevance)
+		line := fmt.Sprintf("- [%d] %s | type=%s | people=%s | topics=%s | confidence=%.2f | final=%.2f | retrieval=%.2f | recency=%.2f | goal=%.2f",
+			memory.Rank,
+			sanitizePromptField(memory.Summary),
+			sanitizePromptField(memory.Type),
+			joinOrNone(sanitizePromptList(memory.People)),
+			joinOrNone(sanitizePromptList(memory.Topics)),
+			memory.Confidence,
+			memory.Scores.Final,
+			memory.Scores.Retrieval,
+			memory.Scores.Recency,
+			memory.Scores.GoalRelevance,
+		)
 		if memory.ObservedAt != "" {
-			line += fmt.Sprintf(" | first_observed=%s | evidence=%s | source=%s | time_scope=%s", memory.ObservedAt, memory.Evidence, memory.SourceReference, memory.TimeScope)
+			line += fmt.Sprintf(" | first_observed=%s | evidence=%s | source=%s | time_scope=%s",
+				sanitizePromptField(memory.ObservedAt),
+				sanitizePromptField(memory.Evidence),
+				sanitizePromptField(memory.SourceReference),
+				sanitizePromptField(memory.TimeScope),
+			)
 		}
 		if memory.Evidence == "meeting_note" {
-			line += fmt.Sprintf(" | note_title=%q | meeting_date=%s | speaker=%s", memory.SourceTitle, memory.MeetingDate, memory.Speaker)
+			line += fmt.Sprintf(" | note_title=%q | meeting_date=%s | speaker=%s",
+				sanitizePromptField(memory.SourceTitle),
+				sanitizePromptField(memory.MeetingDate),
+				sanitizePromptField(memory.Speaker),
+			)
 		}
 		if memory.CorrectedAt != "" {
-			line += " | user_corrected=" + memory.CorrectedAt
+			line += " | user_corrected=" + sanitizePromptField(memory.CorrectedAt)
 		}
 		if memory.WorkingState != "" {
-			line += " | working_state=" + memory.WorkingState
+			line += " | working_state=" + sanitizePromptField(memory.WorkingState)
 		}
 		if len(memory.Relations) > 0 {
-			line += " | relations=" + strings.Join(memory.Relations, "; ")
+			line += " | relations=" + strings.Join(sanitizePromptList(memory.Relations), "; ")
 		}
 		lines = append(lines, line)
 	}
@@ -180,27 +226,30 @@ func buildMemorySection(packet *ContextPacket) string {
 }
 
 func buildPeopleSection(packet *ContextPacket) string {
-	if len(packet.PeopleContext) == 0 {
+	lines := sanitizePromptList(packet.PeopleContext)
+	if len(lines) == 0 {
 		return "People context:\n- No person-specific context was assembled."
 	}
 
-	return "People context:\n- " + strings.Join(packet.PeopleContext, "\n- ")
+	return "People context:\n- " + strings.Join(lines, "\n- ")
 }
 
 func buildTopicSection(packet *ContextPacket) string {
-	if len(packet.TopicContext) == 0 {
+	lines := sanitizePromptList(packet.TopicContext)
+	if len(lines) == 0 {
 		return "Topic context:\n- No topic-specific context was assembled."
 	}
 
-	return "Topic context:\n- " + strings.Join(packet.TopicContext, "\n- ")
+	return "Topic context:\n- " + strings.Join(lines, "\n- ")
 }
 
 func buildBeliefSection(packet *ContextPacket) string {
-	if len(packet.BeliefContext) == 0 {
+	lines := sanitizePromptList(packet.BeliefContext)
+	if len(lines) == 0 {
 		return "Belief context:\n- No tracked beliefs matched the current context."
 	}
 
-	return "Belief context:\n- " + strings.Join(packet.BeliefContext, "\n- ")
+	return "Belief context:\n- " + strings.Join(lines, "\n- ")
 }
 
 func buildGroundingRules(packet *ContextPacket) string {
