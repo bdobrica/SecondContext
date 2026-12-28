@@ -5,8 +5,11 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,7 +18,30 @@ const (
 	maxRequestMetadataBytes = 64 << 10
 	maxListResults          = 100
 	maxSearchResults        = 50
+	requestBodyReadTimeout  = 15 * time.Second
 )
+
+func setRequestBodyReadDeadline(w http.ResponseWriter, r *http.Request) func() {
+	controller := http.NewResponseController(w)
+	deadline := time.Now().Add(requestBodyReadTimeout)
+	if ctxDeadline, ok := r.Context().Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := controller.SetReadDeadline(deadline); err != nil {
+		return func() {}
+	}
+	return func() {
+		_ = controller.SetReadDeadline(time.Time{})
+	}
+}
+
+func isReadTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
 
 type requestBodyError struct {
 	status  int
@@ -61,6 +87,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, destination any, dis
 	if err := validateJSONContentType(r); err != nil {
 		return err
 	}
+	clearDeadline := setRequestBodyReadDeadline(w, r)
+	defer clearDeadline()
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestBodyBytes)
 	decoder := json.NewDecoder(r.Body)
 	if disallowUnknownFields {
@@ -83,6 +111,9 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, destination any, dis
 }
 
 func classifyJSONBodyError(err error) error {
+	if isReadTimeoutError(err) {
+		return &requestBodyError{status: http.StatusRequestTimeout, message: "request body read timed out", code: "request_timeout"}
+	}
 	var maxBytesError *http.MaxBytesError
 	if errors.As(err, &maxBytesError) {
 		return &requestBodyError{status: http.StatusRequestEntityTooLarge, message: "request body exceeds 1 MiB limit", code: "request_too_large"}

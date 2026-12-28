@@ -24,11 +24,18 @@ func (s *Server) handleMeetingNote(w http.ResponseWriter, r *http.Request) {
 		s.historyError(w, r, 503, "learning_unavailable")
 		return
 	}
+	clearDeadline := setRequestBodyReadDeadline(w, r)
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		clearDeadline()
+		if isReadTimeoutError(err) {
+			s.writeAPIError(w, r, http.StatusRequestTimeout, "request body read timed out", "invalid_request_error", "request_timeout", "")
+			return
+		}
 		s.historyError(w, r, 400, "invalid_note_upload")
 		return
 	}
+	clearDeadline()
 	defer r.MultipartForm.RemoveAll()
 	for key, values := range r.MultipartForm.Value {
 		if len(values) != 1 || (key != "purpose" && key != "name" && key != "format" && key != "text" && key != "meeting_date") {

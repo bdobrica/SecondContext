@@ -93,8 +93,14 @@ func (s *Server) readHistoryJSON(w http.ResponseWriter, r *http.Request, limit i
 		s.writeAPIError(w, r, err.status, err.message, "invalid_request_error", err.code, "")
 		return nil, false
 	}
+	clearDeadline := setRequestBodyReadDeadline(w, r)
+	defer clearDeadline()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
+		if isReadTimeoutError(err) {
+			s.writeAPIError(w, r, http.StatusRequestTimeout, "request body read timed out", "invalid_request_error", "request_timeout", "")
+			return nil, false
+		}
 		s.historyError(w, r, 413, "request_too_large")
 		return nil, false
 	}

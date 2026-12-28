@@ -12,17 +12,75 @@ import (
 
 type subjectConnectionKey struct{}
 
+const (
+	subjectLockDialTimeout = 5 * time.Second
+	subjectLockWaitTimeout = 2 * time.Second
+)
+
+func (s *Server) requiresSubjectFence(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/healthz", "/v1/models", "/memory/inspector", "/memory/inspector.js":
+		return false
+	}
+	if s.cfg.HTTP.MetricsEnabled && r.URL.Path == s.cfg.HTTP.MetricsPath {
+		return false
+	}
+	return true
+}
+
+func subjectFenceNeedsExclusiveLock(r *http.Request) bool {
+	if r.URL.Path == "/v1/subjects/purge" {
+		return true
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/responses", "/v1/chat/completions":
+		return r.Header.Get("X-SecondContext-Turn") != ""
+	case "/memory/search", "/v1/knowledge/query", "/v1/context/capabilities", "/v1/knowledge/capabilities":
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Server) acquireSubjectLockSlot(ctx context.Context) (func(), error) {
+	if s.subjectLockSlots == nil {
+		return func() {}, nil
+	}
+	timer := time.NewTimer(subjectLockWaitTimeout)
+	defer timer.Stop()
+	select {
+	case s.subjectLockSlots <- struct{}{}:
+		return func() { <-s.subjectLockSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, errors.New("subject lock pool saturated")
+	}
+}
+
 // Hold a cross-process subject lock for the complete HTTP operation, including
-// remote index/LLM calls. A dedicated connection avoids exhausting the repository
-// pool with lock waiters. Closing it releases the lock even after cancellation.
+// remote index/LLM calls. A bounded semaphore caps dedicated connections outside
+// the repository pool so slow requests cannot exhaust PostgreSQL max_connections.
+// Closing the connection releases the lock even after cancellation.
 func (s *Server) subjectFence(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		subject := authenticatedSubject(r.Context())
-		if subject == "" || s.dbPool == nil {
+		if subject == "" || s.dbPool == nil || !s.requiresSubjectFence(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		conn, err := pgx.ConnectConfig(r.Context(), s.dbPool.Config().ConnConfig.Copy())
+		releaseSlot, err := s.acquireSubjectLockSlot(r.Context())
+		if err != nil {
+			s.writeAPIError(w, r, 503, "subject storage unavailable", "server_error", "subject_unavailable", "")
+			return
+		}
+		defer releaseSlot()
+		dialCtx, dialCancel := context.WithTimeout(r.Context(), subjectLockDialTimeout)
+		conn, err := pgx.ConnectConfig(dialCtx, s.dbPool.Config().ConnConfig.Copy())
+		dialCancel()
 		if err != nil {
 			s.writeAPIError(w, r, 503, "subject storage unavailable", "server_error", "subject_unavailable", "")
 			return
@@ -39,8 +97,10 @@ func (s *Server) subjectFence(next http.Handler) http.Handler {
 				s.historyBusy(w, r, conn, subject)
 				return
 			}
-		} else {
+		} else if subjectFenceNeedsExclusiveLock(r) {
 			_, err = conn.Exec(r.Context(), "SELECT pg_advisory_lock(hashtextextended($1, 0))", "secondcontext:subject:"+subject)
+		} else {
+			_, err = conn.Exec(r.Context(), "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))", "secondcontext:subject:"+subject)
 		}
 		if err != nil {
 			s.writeAPIError(w, r, 503, "subject storage unavailable", "server_error", "subject_unavailable", "")

@@ -17,16 +17,17 @@ import (
 )
 
 type Server struct {
-	decisions *decisions.Client
-	cfg       config.Config
-	logger    *slog.Logger
-	dbPool    *pgxpool.Pool
-	llm       llm.Client
-	knowledge knowledge.KnowledgeProvider
-	auth      *requestAuthenticator
-	obs       *observability
-	rate      *requestRateLimiter
-	client    *clientIPResolver
+	decisions        *decisions.Client
+	cfg              config.Config
+	logger           *slog.Logger
+	dbPool           *pgxpool.Pool
+	llm              llm.Client
+	knowledge        knowledge.KnowledgeProvider
+	auth             *requestAuthenticator
+	obs              *observability
+	rate             *requestRateLimiter
+	client           *clientIPResolver
+	subjectLockSlots chan struct{}
 }
 
 type healthResponse struct {
@@ -47,17 +48,73 @@ func NewServerWithClient(cfg config.Config, logger *slog.Logger, dbPool *pgxpool
 	if cfg.Knowledge.Enabled {
 		provider = knowledge.NewHTTPProvider(cfg.Knowledge)
 	}
+	maxLockConns := int(cfg.Postgres.MaxConns)
+	if maxLockConns <= 0 {
+		maxLockConns = 16
+	}
+	if maxLockConns > 32 {
+		maxLockConns = 32
+	}
+	if maxLockConns < 4 {
+		maxLockConns = 4
+	}
 	return &Server{
-		cfg:       cfg,
-		decisions: decisions.New(cfg.Decisions),
-		knowledge: provider,
-		logger:    logger,
-		dbPool:    dbPool,
-		llm:       newObservedLLMClient(client, logger, obs),
-		auth:      newRequestAuthenticator(cfg.Auth),
-		obs:       obs,
-		rate:      newRequestRateLimiter(cfg.HTTP.RateLimitRPM, time.Minute),
-		client:    newClientIPResolver(cfg.HTTP.TrustedProxies),
+		cfg:              cfg,
+		decisions:        decisions.New(cfg.Decisions),
+		knowledge:        provider,
+		logger:           logger,
+		dbPool:           dbPool,
+		llm:              newObservedLLMClient(client, logger, obs),
+		auth:             newRequestAuthenticator(cfg.Auth),
+		obs:              obs,
+		rate:             newRequestRateLimiter(cfg.HTTP.RateLimitRPM, time.Minute),
+		client:           newClientIPResolver(cfg.HTTP.TrustedProxies),
+		subjectLockSlots: make(chan struct{}, maxLockConns),
+	}
+}
+
+func (s *Server) requestTimeout(r *http.Request) time.Duration {
+	base := s.cfg.OpenAI.RequestTimeout
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/responses":
+		streamCeiling := base * 4
+		if streamCeiling < 5*time.Minute {
+			streamCeiling = 5 * time.Minute
+		}
+		return streamCeiling
+	case "/memory/notes":
+		noteLimit := s.cfg.Knowledge.Timeout
+		if noteLimit < 20*time.Second {
+			noteLimit = 20 * time.Second
+		}
+		return noteLimit + 10*time.Second
+	default:
+		if base < 30*time.Second {
+			return 30 * time.Second
+		}
+		return base + 15*time.Second
+	}
+}
+
+func (s *Server) requestTimeoutMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.serveWithTimeout(s.requestTimeout(r), next, w, r)
+	})
+}
+
+func (s *Server) serveWithTimeout(timeout time.Duration, next http.Handler, w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	wrapped, ok := w.(middleware.WrapResponseWriter)
+	if !ok {
+		wrapped = middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+	}
+	next.ServeHTTP(wrapped, r.WithContext(ctx))
+	if ctx.Err() == context.DeadlineExceeded && r.Context().Err() == nil && wrapped.Status() == 0 {
+		s.writeAPIError(wrapped, r, http.StatusGatewayTimeout, "request timed out", "server_error", "gateway_timeout", "")
 	}
 }
 
@@ -66,7 +123,6 @@ func (s *Server) Handler() http.Handler {
 	router.Use(middleware.RequestID)
 	router.Use(s.client.middleware)
 	router.Use(middleware.Recoverer)
-	router.Use(middleware.Timeout(30 * time.Second))
 	if s.auth != nil {
 		router.Use(s.auth.middleware(s))
 	}
@@ -74,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 		router.Use(s.rate.middleware(s))
 	}
 	router.Use(s.loggingMiddleware)
+	router.Use(s.requestTimeoutMiddleware)
 	router.Use(s.subjectFence)
 
 	if s.cfg.HTTP.MetricsEnabled {
