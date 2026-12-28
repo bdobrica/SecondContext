@@ -14,8 +14,13 @@
     const form = body instanceof FormData;
     if (body !== undefined && !form) headers["Content-Type"] = "application/json";
     const response = await fetch(path, {method, headers, body: body === undefined ? undefined : form ? body : JSON.stringify(body), credentials: "omit", cache: "no-store", redirect: "error"});
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error?.message || `Request failed (${response.status})`);
+    const raw = await response.text();
+    let result = null;
+    if (raw) {
+      try { result = JSON.parse(raw); } catch { result = null; }
+    }
+    if (!response.ok) throw new Error(result?.error?.message || `Request failed (${response.status})`);
+    if (result === null) throw new Error(`Invalid JSON response (${response.status})`);
     return result;
   }
   async function action(fn, notice = "") {

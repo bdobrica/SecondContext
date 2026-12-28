@@ -152,11 +152,11 @@ func validateLabelSlice(values []string) ([]string, bool) {
 
 func (s *Server) handleCorrectObservation(w http.ResponseWriter, r *http.Request) {
 	if authenticatedSubject(r.Context()) == "" {
-		s.historyError(w, r, 401, "authentication_required")
+		s.learningError(w, r, 401, "authentication_required", "authentication required")
 		return
 	}
 	if s.dbPool == nil {
-		s.historyError(w, r, 503, "learning_unavailable")
+		s.learningError(w, r, 503, "learning_unavailable", "conversational learning is unavailable")
 		return
 	}
 	var body struct {
@@ -170,14 +170,14 @@ func (s *Server) handleCorrectObservation(w http.ResponseWriter, r *http.Request
 	}
 	body.Summary = strings.TrimSpace(body.Summary)
 	if body.Summary == "" || len(body.Summary) > 2000 {
-		s.historyError(w, r, 400, "invalid_observation_summary")
+		s.learningError(w, r, 400, "invalid_observation_summary", "observation summary must be between 1 and 2000 characters")
 		return
 	}
 	patch := observationPatch{Summary: body.Summary}
 	if body.People != nil {
 		cleaned, ok := validateLabelSlice(*body.People)
 		if !ok {
-			s.historyError(w, r, 400, "invalid_observation_people")
+			s.learningError(w, r, 400, "invalid_observation_people", "observation people must contain at most 20 non-empty labels")
 			return
 		}
 		patch.People = &cleaned
@@ -185,7 +185,7 @@ func (s *Server) handleCorrectObservation(w http.ResponseWriter, r *http.Request
 	if body.Topics != nil {
 		cleaned, ok := validateLabelSlice(*body.Topics)
 		if !ok {
-			s.historyError(w, r, 400, "invalid_observation_topics")
+			s.learningError(w, r, 400, "invalid_observation_topics", "observation topics must contain at most 20 non-empty labels")
 			return
 		}
 		patch.Topics = &cleaned
@@ -196,7 +196,7 @@ func (s *Server) handleCorrectObservation(w http.ResponseWriter, r *http.Request
 		if trimmed != "" {
 			parsed, err := time.Parse(time.RFC3339, trimmed)
 			if err != nil {
-				s.historyError(w, r, 400, "invalid_observation_expiry")
+				s.learningError(w, r, 400, "invalid_observation_expiry", "observation expires_at must be an RFC3339 timestamp or empty")
 				return
 			}
 			utc := parsed.UTC()

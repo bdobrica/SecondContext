@@ -527,13 +527,26 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	return tx.Commit(ctx)
 }
 
+func (s *Server) learningError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	errType := "invalid_request_error"
+	switch {
+	case status == http.StatusUnauthorized:
+		errType = authErrorType
+	case status == http.StatusForbidden:
+		errType = authorizationErrorType
+	case status >= 500:
+		errType = "server_error"
+	}
+	s.writeAPIError(w, r, status, message, errType, code, "")
+}
+
 func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 	if authenticatedSubject(r.Context()) == "" {
-		s.historyError(w, r, 401, "authentication_required")
+		s.learningError(w, r, 401, "authentication_required", "authentication required")
 		return
 	}
 	if s.dbPool == nil {
-		s.historyError(w, r, 503, "learning_unavailable")
+		s.learningError(w, r, 503, "learning_unavailable", "conversational learning is unavailable")
 		return
 	}
 	user, _, err := s.actorUser(r.Context())
@@ -549,7 +562,7 @@ func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if body.Enabled == nil {
-			s.historyError(w, r, 400, "invalid_learning_setting")
+			s.learningError(w, r, 400, "invalid_learning_setting", "enabled boolean field is required")
 			return
 		}
 		err = s.setLearning(r.Context(), user.ID, *body.Enabled)
@@ -595,11 +608,11 @@ func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLearningRetry(w http.ResponseWriter, r *http.Request) {
 	if authenticatedSubject(r.Context()) == "" {
-		s.historyError(w, r, 401, "authentication_required")
+		s.learningError(w, r, 401, "authentication_required", "authentication required")
 		return
 	}
 	if s.dbPool == nil {
-		s.historyError(w, r, 503, "learning_unavailable")
+		s.learningError(w, r, 503, "learning_unavailable", "conversational learning is unavailable")
 		return
 	}
 	// Retrying is scoped to the authenticated account, and never revives suppressed

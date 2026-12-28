@@ -136,7 +136,7 @@ func (s *Server) handleChatCompletion(w http.ResponseWriter, r *http.Request) {
 	var result llm.ChatResult
 	if command := parseMemoryCommand(request.text); command.Action != "" {
 		if !memoryCommandTextFormat(request.upstream.Body) {
-			s.historyError(w, r, 400, "memory_command_requires_text")
+			s.learningError(w, r, 400, "memory_command_requires_text", "memory commands require a plain-text response format")
 			return
 		}
 		reply, commandErr := s.executeMemoryCommand(r.Context(), request.context, command, false)

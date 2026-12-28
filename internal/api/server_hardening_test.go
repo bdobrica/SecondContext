@@ -191,3 +191,54 @@ func TestRunLearningCaptureSafeRecoversPanic(t *testing.T) {
 		t.Fatalf("unexpected panic log entry: %v", entry)
 	}
 }
+
+func TestLearningEndpointsUseDomainErrorMessages(t *testing.T) {
+	cfg := config.Config{
+		App: config.AppConfig{Name: "second-context", Env: "test"},
+		Auth: config.AuthConfig{
+			Enabled: true,
+			Tokens:  []config.AuthTokenConfig{{Subject: "alice", Token: "alice-secret"}},
+		},
+	}
+	server := NewServerWithClient(cfg, slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, &fakeLLMClient{})
+	handler := server.Handler()
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "learning unavailable", method: http.MethodGet, path: "/memory/learning", wantStatus: http.StatusServiceUnavailable, wantCode: "learning_unavailable"},
+		{name: "learning retry unavailable", method: http.MethodPost, path: "/memory/learning/retry", body: `{}`, wantStatus: http.StatusServiceUnavailable, wantCode: "learning_unavailable"},
+		{name: "correct observation unavailable", method: http.MethodPatch, path: "/memory/00000000-0000-4000-8000-000000000001", body: `{"summary":"updated"}`, wantStatus: http.StatusServiceUnavailable, wantCode: "learning_unavailable"},
+		{name: "meeting notes unavailable", method: http.MethodPost, path: "/memory/notes", wantStatus: http.StatusServiceUnavailable, wantCode: "learning_unavailable"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer alice-secret")
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "conversation history") {
+				t.Fatalf("non-history endpoint returned misleading history error message: %s", rec.Body.String())
+			}
+			var payload apiErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if payload.Error.Code != tc.wantCode {
+				t.Fatalf("error code = %q, want %q", payload.Error.Code, tc.wantCode)
+			}
+		})
+	}
+}
