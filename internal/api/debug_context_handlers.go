@@ -39,6 +39,20 @@ type debugContextQuery struct {
 
 func (s *Server) handleGetDebugContext(w http.ResponseWriter, r *http.Request) {
 	query := parseDebugContextQuery(r)
+	if query.CompareAnswers {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeAPIError(w, r, http.StatusMethodNotAllowed, "answer comparison triggers LLM generation and requires POST /debug/context", "invalid_request_error", "method_not_allowed", "compare")
+		return
+	}
+	s.serveDebugContext(w, r, query)
+}
+
+func (s *Server) handlePostDebugContext(w http.ResponseWriter, r *http.Request) {
+	query := parseDebugContextQuery(r)
+	s.serveDebugContext(w, r, query)
+}
+
+func (s *Server) serveDebugContext(w http.ResponseWriter, r *http.Request, query debugContextQuery) {
 	resolvedRequestUser, err := s.resolveUserExternalID(r.Context(), requestUserSelector{Param: "user_external_id", Value: query.UserExternalID})
 	if err != nil {
 		s.writeRequestScopeError(w, r, err)
@@ -137,9 +151,14 @@ func (s *Server) buildDebugContextResponse(ctx context.Context, query debugConte
 		if hasActor {
 			user = actor
 		} else {
-			user, err = users.Ensure(ctx, db.EnsureUserParams{ExternalID: resolvedRequestUser, Email: s.cfg.Dev.UserEmail, DisplayName: firstNonEmpty(resolvedRequestUser, s.cfg.Dev.UserName)})
+			foundUser, err := users.GetByExternalID(ctx, resolvedRequestUser)
 			if err != nil {
-				return debugContextResponse{}, err
+				if !errors.Is(err, pgx.ErrNoRows) {
+					return debugContextResponse{}, err
+				}
+				user = models.User{ExternalID: resolvedRequestUser}
+			} else {
+				user = foundUser
 			}
 		}
 	}

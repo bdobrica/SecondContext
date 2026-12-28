@@ -106,3 +106,69 @@ func (r *TopicRepository) GetByID(ctx context.Context, topicID string) (models.T
 
 	return topic, err
 }
+
+func (r *TopicRepository) ListByIDs(ctx context.Context, userID string, topicIDs []string) (map[string]models.Topic, error) {
+	unique := make([]string, 0, len(topicIDs))
+	seen := make(map[string]struct{}, len(topicIDs))
+	for _, id := range topicIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		unique = append(unique, trimmed)
+	}
+	result := make(map[string]models.Topic, len(unique))
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	var (
+		query string
+		args  []any
+	)
+	if trimmedUser := strings.TrimSpace(userID); trimmedUser != "" {
+		query = `
+			SELECT id::text, user_id::text, name, normalized_name, aliases, metadata, created_at, updated_at
+			FROM topics
+			WHERE user_id = $1::uuid AND id = ANY($2::uuid[])
+		`
+		args = []any{trimmedUser, unique}
+	} else {
+		query = `
+			SELECT id::text, user_id::text, name, normalized_name, aliases, metadata, created_at, updated_at
+			FROM topics
+			WHERE id = ANY($1::uuid[])
+		`
+		args = []any{unique}
+	}
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var topic models.Topic
+		var metadata []byte
+		if err := rows.Scan(
+			&topic.ID,
+			&topic.UserID,
+			&topic.Name,
+			&topic.NormalizedName,
+			&topic.Aliases,
+			&metadata,
+			&topic.CreatedAt,
+			&topic.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		topic.Metadata = scanJSON(metadata)
+		result[topic.ID] = topic
+	}
+	return result, rows.Err()
+}

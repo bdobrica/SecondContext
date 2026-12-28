@@ -487,7 +487,7 @@ Core validation commands:
 - `curl http://localhost:8080/memory/search -H 'Content-Type: application/json' -d '{"query":"api scoped review request","goal":"pick the best review strategy for Alex","user_external_id":"dev-user","people":["Alex"],"confidence_threshold":0.5,"limit":5}'`
 - `curl 'http://localhost:8080/memory?user_external_id=dev-user'`
 - `curl http://localhost:8080/metrics`
-- `curl 'http://localhost:8080/debug/context?session_id=<session-id>&compare=true'`
+- `curl -X POST 'http://localhost:8080/debug/context?session_id=<session-id>&compare=true'`
 - `curl 'http://localhost:8080/debug/context?session_id=<session-id>&format=html'`
 - `curl 'http://localhost:8080/debug/beliefs?topic_name=migration&user_external_id=dev-user'`
 - `curl http://localhost:8080/debug/person/<person-id>`

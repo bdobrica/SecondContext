@@ -164,6 +164,7 @@ func (s *Server) Handler() http.Handler {
 	router.Patch("/memory/{memoryID}", s.handleCorrectObservation)
 	if s.debugEndpointsEnabled() {
 		router.Get("/debug/context", s.handleGetDebugContext)
+		router.Post("/debug/context", s.handlePostDebugContext)
 		router.Get("/debug/beliefs", s.handleListDebugBeliefs)
 		router.Get("/debug/person/{personID}", s.handleGetDebugPerson)
 		router.Put("/debug/person/{personID}", s.handleUpdateDebugPerson)
@@ -173,7 +174,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) debugEndpointsEnabled() bool {
-	return isDevelopmentLikeEnv(s.cfg.App.Env)
+	return isDevelopmentLikeEnv(s.cfg.App.Env) && !s.cfg.App.DisableDebugEndpoints
 }
 
 func isDevelopmentLikeEnv(environment string) bool {

@@ -3,6 +3,7 @@ package retrieval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bdobrica/SecondContext/internal/models"
 	"github.com/bdobrica/SecondContext/internal/qdrant"
 	"github.com/bdobrica/SecondContext/internal/scoring"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -101,9 +103,13 @@ func (s *Service) Search(ctx context.Context, params SearchParams) ([]Result, er
 	user := models.User{ID: params.ResolvedUserID}
 	var err error
 	if user.ID == "" {
-		user, err = s.resolveUser(ctx, params.UserExternalID)
+		var exists bool
+		user, exists, err = s.resolveUserReadOnly(ctx, params.UserExternalID)
 		if err != nil {
 			return nil, err
+		}
+		if !exists {
+			return []Result{}, nil
 		}
 	}
 
@@ -339,26 +345,23 @@ func containsAnyCue(text string, cues []string) bool {
 	return false
 }
 
-func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
+func (s *Service) resolveUserReadOnly(ctx context.Context, externalID string) (models.User, bool, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
 		if s.cfg.Auth.Enabled {
-			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+			return models.User{}, false, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
 		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
-	resolvedName := s.cfg.Dev.UserName
-	resolvedEmail := s.cfg.Dev.UserEmail
-	if resolvedExternalID != s.cfg.Dev.UserExternalID {
-		resolvedName = resolvedExternalID
-		resolvedEmail = ""
-	}
 
-	return db.NewUserRepository(s.pool).Ensure(ctx, db.EnsureUserParams{
-		ExternalID:  resolvedExternalID,
-		Email:       resolvedEmail,
-		DisplayName: resolvedName,
-	})
+	user, err := db.NewUserRepository(s.pool).GetByExternalID(ctx, resolvedExternalID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return models.User{}, false, nil
+		}
+		return models.User{}, false, err
+	}
+	return user, true, nil
 }
 
 func uniqueValues(values []string) []string {

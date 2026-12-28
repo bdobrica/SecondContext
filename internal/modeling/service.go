@@ -162,9 +162,12 @@ func (s *Service) BuildPromptContext(ctx context.Context, userExternalID string,
 		return nil, nil
 	}
 
-	user, err := s.resolveUser(ctx, userExternalID)
+	user, exists, err := s.resolveUserReadOnly(ctx, userExternalID)
 	if err != nil {
 		return nil, err
+	}
+	if !exists {
+		return nil, nil
 	}
 
 	peopleRepo := db.NewPersonRepository(s.pool)
@@ -191,13 +194,19 @@ func (s *Service) BuildPromptContext(ctx context.Context, userExternalID string,
 			return nil, err
 		}
 
+		topicIDs := make([]string, 0, len(personModels))
 		for _, modelRecord := range personModels {
-			topic, err := topicRepo.GetByID(ctx, modelRecord.TopicID)
-			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					continue
-				}
-				return nil, err
+			topicIDs = append(topicIDs, modelRecord.TopicID)
+		}
+		topicsByID, err := topicRepo.ListByIDs(ctx, user.ID, topicIDs)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, modelRecord := range personModels {
+			topic, ok := topicsByID[modelRecord.TopicID]
+			if !ok {
+				continue
 			}
 			if len(topicFilter) > 0 {
 				if _, ok := topicFilter[normalizeKey(topic.Name)]; !ok {
@@ -383,17 +392,26 @@ func (s *Service) loadProfile(ctx context.Context, person models.Person, topicID
 		return PersonProfile{}, err
 	}
 
-	views := make([]PersonModelView, 0, len(modelRecords))
+	topicIDs := make([]string, 0, len(modelRecords))
 	for _, modelRecord := range modelRecords {
 		if filterTopicID != "" && modelRecord.TopicID != filterTopicID {
 			continue
 		}
-		topic, err := topicRepo.GetByID(ctx, modelRecord.TopicID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
-			}
-			return PersonProfile{}, err
+		topicIDs = append(topicIDs, modelRecord.TopicID)
+	}
+	topicsByID, err := topicRepo.ListByIDs(ctx, person.UserID, topicIDs)
+	if err != nil {
+		return PersonProfile{}, err
+	}
+
+	views := make([]PersonModelView, 0, len(topicIDs))
+	for _, modelRecord := range modelRecords {
+		if filterTopicID != "" && modelRecord.TopicID != filterTopicID {
+			continue
+		}
+		topic, ok := topicsByID[modelRecord.TopicID]
+		if !ok {
+			continue
 		}
 		views = append(views, PersonModelView{
 			Model:             modelRecord,
@@ -468,26 +486,23 @@ func parseObservation(raw string) (updateObservation, error) {
 	return observation, nil
 }
 
-func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
+func (s *Service) resolveUserReadOnly(ctx context.Context, externalID string) (models.User, bool, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
 		if s.cfg.Auth.Enabled {
-			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+			return models.User{}, false, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
 		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
-	resolvedName := s.cfg.Dev.UserName
-	resolvedEmail := s.cfg.Dev.UserEmail
-	if resolvedExternalID != s.cfg.Dev.UserExternalID {
-		resolvedName = resolvedExternalID
-		resolvedEmail = ""
-	}
 
-	return db.NewUserRepository(s.pool).Ensure(ctx, db.EnsureUserParams{
-		ExternalID:  resolvedExternalID,
-		Email:       resolvedEmail,
-		DisplayName: resolvedName,
-	})
+	user, err := db.NewUserRepository(s.pool).GetByExternalID(ctx, resolvedExternalID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return models.User{}, false, nil
+		}
+		return models.User{}, false, err
+	}
+	return user, true, nil
 }
 
 func resolveCandidate(observed string, aliases, candidates []string) (string, []string, bool) {

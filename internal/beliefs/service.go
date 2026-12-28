@@ -150,9 +150,12 @@ func (s *Service) ListBeliefs(ctx context.Context, params ListBeliefsParams) ([]
 		return nil, &Error{StatusCode: http.StatusBadRequest, Message: "limit must not exceed 100", Type: "invalid_request_error", Code: "invalid_limit", Param: "limit"}
 	}
 
-	user, err := s.resolveUser(ctx, params.UserExternalID)
+	user, exists, err := s.resolveUserReadOnly(ctx, params.UserExternalID)
 	if err != nil {
 		return nil, err
+	}
+	if !exists {
+		return nil, nil
 	}
 
 	beliefsRepo := db.NewBeliefRepository(s.pool)
@@ -191,9 +194,12 @@ func (s *Service) BuildPromptContext(ctx context.Context, userExternalID string,
 		return nil, nil
 	}
 
-	user, err := s.resolveUser(ctx, userExternalID)
+	user, exists, err := s.resolveUserReadOnly(ctx, userExternalID)
 	if err != nil {
 		return nil, err
+	}
+	if !exists {
+		return nil, nil
 	}
 
 	beliefsRepo := db.NewBeliefRepository(s.pool)
@@ -411,15 +417,28 @@ func mergeBeliefMetadata(raw json.RawMessage, observation beliefObservation, con
 }
 
 func (s *Service) toViews(ctx context.Context, beliefsList []models.Belief) []BeliefView {
-	topicRepo := db.NewTopicRepository(s.pool)
+	topicIDs := make([]string, 0, len(beliefsList))
+	userID := ""
+	for _, belief := range beliefsList {
+		if userID == "" {
+			userID = belief.UserID
+		}
+		if id := strings.TrimSpace(belief.TopicID); id != "" {
+			topicIDs = append(topicIDs, id)
+		}
+	}
+	var topicsByID map[string]models.Topic
+	if s.pool != nil && len(topicIDs) > 0 {
+		if loaded, err := db.NewTopicRepository(s.pool).ListByIDs(ctx, userID, topicIDs); err == nil {
+			topicsByID = loaded
+		}
+	}
+
 	views := make([]BeliefView, 0, len(beliefsList))
 	for _, belief := range beliefsList {
 		var topic models.Topic
-		if strings.TrimSpace(belief.TopicID) != "" {
-			loadedTopic, err := topicRepo.GetByID(ctx, belief.TopicID)
-			if err == nil {
-				topic = loadedTopic
-			}
+		if id := strings.TrimSpace(belief.TopicID); id != "" && topicsByID != nil {
+			topic = topicsByID[id]
 		}
 
 		view := BeliefView{
@@ -462,26 +481,23 @@ func stanceSummary(stance string) string {
 	}
 }
 
-func (s *Service) resolveUser(ctx context.Context, externalID string) (models.User, error) {
+func (s *Service) resolveUserReadOnly(ctx context.Context, externalID string) (models.User, bool, error) {
 	resolvedExternalID := strings.TrimSpace(externalID)
 	if resolvedExternalID == "" {
 		if s.cfg.Auth.Enabled {
-			return models.User{}, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
+			return models.User{}, false, &Error{StatusCode: http.StatusUnauthorized, Message: "authentication required", Type: "authentication_error", Code: "authentication_required"}
 		}
 		resolvedExternalID = s.cfg.Dev.UserExternalID
 	}
-	resolvedName := s.cfg.Dev.UserName
-	resolvedEmail := s.cfg.Dev.UserEmail
-	if resolvedExternalID != s.cfg.Dev.UserExternalID {
-		resolvedName = resolvedExternalID
-		resolvedEmail = ""
-	}
 
-	return db.NewUserRepository(s.pool).Ensure(ctx, db.EnsureUserParams{
-		ExternalID:  resolvedExternalID,
-		Email:       resolvedEmail,
-		DisplayName: resolvedName,
-	})
+	user, err := db.NewUserRepository(s.pool).GetByExternalID(ctx, resolvedExternalID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return models.User{}, false, nil
+		}
+		return models.User{}, false, err
+	}
+	return user, true, nil
 }
 
 func isBeliefBearingMemoryType(memoryType string) bool {

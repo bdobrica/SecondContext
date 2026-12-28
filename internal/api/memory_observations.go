@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,7 +16,8 @@ import (
 // source quote retained after correction. Offset pagination is for inspection;
 // mutation always resolves a fresh subject-owned target under the subject fence.
 func (s *Server) observations(ctx context.Context, user, query string, limit, offset int) ([]models.MemoryItem, error) {
-	rows, err := s.dbPool.Query(ctx, `SELECT m.id::text FROM memory_items m
+	rows, err := s.dbPool.Query(ctx, `SELECT m.id::text, m.user_id::text, COALESCE(m.session_id::text, ''), COALESCE(m.source_message_id::text, ''), COALESCE(m.qdrant_point_id, ''), m.memory_type, m.source, m.raw_text, m.summary, m.people, m.topics, m.importance, m.utility, m.belief_impact, m.confidence, m.expires_at, m.metadata, m.created_at, m.updated_at
+ FROM memory_items m
  JOIN learning_captures c ON c.id=m.capture_id
  WHERE m.user_id=$1 AND m.capture_id IS NOT NULL
  AND (c.status<>'suppressed' OR m.metadata ? 'corrected_at')
@@ -28,27 +30,45 @@ func (s *Server) observations(ctx context.Context, user, query string, limit, of
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	result := make([]models.MemoryItem, 0, limit)
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		var m models.MemoryItem
+		var metadata []byte
+		if err = rows.Scan(
+			&m.ID,
+			&m.UserID,
+			&m.SessionID,
+			&m.SourceMessageID,
+			&m.QdrantPointID,
+			&m.MemoryType,
+			&m.Source,
+			&m.RawText,
+			&m.Summary,
+			&m.People,
+			&m.Topics,
+			&m.Importance,
+			&m.Utility,
+			&m.BeliefImpact,
+			&m.Confidence,
+			&m.ExpiresAt,
+			&metadata,
+			&m.CreatedAt,
+			&m.UpdatedAt,
+		); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		ids = append(ids, id)
+		if len(metadata) == 0 {
+			m.Metadata = json.RawMessage(`{}`)
+		} else {
+			m.Metadata = json.RawMessage(metadata)
+		}
+		result = append(result, m)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, err
-	}
-	result := make([]models.MemoryItem, 0, len(ids))
-	for _, id := range ids {
-		m, e := db.NewMemoryRepository(s.dbPool).GetByID(ctx, id)
-		if e != nil {
-			return nil, e
-		}
-		result = append(result, m)
 	}
 	if err := db.NewMemoryRepository(s.dbPool).AnnotateObservations(ctx, result); err != nil {
 		return nil, err
@@ -64,7 +84,7 @@ func (s *Server) handleObservations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		s.historyError(w, r, 401, "authentication_required")
+		s.learningError(w, r, 401, "authentication_required", "authentication required")
 		return
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -73,7 +93,7 @@ func (s *Server) handleObservations(w http.ResponseWriter, r *http.Request) {
 		offset, err = strconv.Atoi(raw)
 	}
 	if err != nil || offset < 0 || offset > 1000000 || len(query) > 300 {
-		s.historyError(w, r, 400, "invalid_observation_query")
+		s.learningError(w, r, 400, "invalid_observation_query", "invalid observation query or pagination offset")
 		return
 	}
 	memories, err := s.observations(r.Context(), user.ID, query, 51, offset)
@@ -85,7 +105,7 @@ func (s *Server) handleObservations(w http.ResponseWriter, r *http.Request) {
 	if more {
 		memories = memories[:50]
 	}
-	ids := []string{}
+	ids := make([]string, 0, len(memories))
 	for _, m := range memories {
 		ids = append(ids, m.ID)
 	}

@@ -20,6 +20,24 @@ import (
 	memsvc "github.com/bdobrica/SecondContext/internal/memory"
 )
 
+func TestDebugContextEndpointCompareAnswersRequiresPost(t *testing.T) {
+	cfg := config.Config{
+		App: config.AppConfig{Name: "salience-graph", Env: "test"},
+	}
+	server := NewServerWithClient(cfg, slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, &fakeLLMClient{})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/debug/context?input=test&compare=true", nil)
+	server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected status %d, got %d body=%s", http.StatusMethodNotAllowed, recorder.Code, recorder.Body.String())
+	}
+	if allow := recorder.Header().Get("Allow"); allow != http.MethodPost {
+		t.Fatalf("expected Allow: POST, got %q", allow)
+	}
+}
+
 func TestDebugContextEndpointNotExposedOutsideDev(t *testing.T) {
 	cfg := config.Config{
 		App: config.AppConfig{Name: "salience-graph", Env: "production"},
@@ -228,7 +246,7 @@ func TestDebugContextEndpointCompareAnswers(t *testing.T) {
 	defer func() { _ = memoryService.Delete(context.Background(), seed.ID) }()
 
 	debugRecorder := httptest.NewRecorder()
-	debugRequest := httptest.NewRequest(http.MethodGet, "/debug/context?input=Help%20me%20ask%20Alex%20to%20review%20the%20proposal.&goal=get_review&people=Alex&topics=api_review&user_external_id="+requestUser+"&compare=true", nil)
+	debugRequest := httptest.NewRequest(http.MethodPost, "/debug/context?input=Help%20me%20ask%20Alex%20to%20review%20the%20proposal.&goal=get_review&people=Alex&topics=api_review&user_external_id="+requestUser+"&compare=true", nil)
 	server.Handler().ServeHTTP(debugRecorder, debugRequest)
 	if debugRecorder.Code != http.StatusOK {
 		t.Fatalf("unexpected debug status %d body=%s", debugRecorder.Code, debugRecorder.Body.String())
