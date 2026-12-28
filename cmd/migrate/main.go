@@ -15,7 +15,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fatalf("usage: %s <up|down|version> [steps]", os.Args[0])
+		fatalf("usage: %s <up|down|version|force> [steps|version]", os.Args[0])
 	}
 
 	cfg, err := config.Load()
@@ -60,6 +60,18 @@ func main() {
 		}
 
 		fmt.Printf("version=%d dirty=%t\n", version, dirty)
+	case "force":
+		if len(os.Args) < 3 {
+			fatalf("usage: %s force <version>", os.Args[0])
+		}
+		version, err := strconv.Atoi(os.Args[2])
+		if err != nil || version < 0 {
+			fatalf("invalid force version %q", os.Args[2])
+		}
+		if err := db.ForceMigrationVersion(cfg.Postgres, migrationsDir, version); err != nil {
+			fatalf("migrate force: %v", err)
+		}
+		fmt.Printf("forced migration version=%d dirty=false\n", version)
 	default:
 		fatalf("unsupported command %q", os.Args[1])
 	}
