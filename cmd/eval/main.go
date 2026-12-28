@@ -21,11 +21,13 @@ import (
 	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/llm"
+	"github.com/bdobrica/SecondContext/internal/qdrant"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
 	evalBaseURLEnv     = "SECOND_CONTEXT_BASE_URL"
+	evalAuthTokenEnv   = "SECOND_CONTEXT_AUTH_TOKEN"
 	evalOutputDirEnv   = "EVAL_OUTPUT_DIR"
 	evalOutputDir      = ".artifacts/evaluation"
 	evalSourceLabel    = "eval.evaluation"
@@ -267,8 +269,9 @@ type debugLatestTurnResponse struct {
 }
 
 type demoClient struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL     string
+	bearerToken string
+	httpClient  *http.Client
 }
 
 type seedState struct {
@@ -450,7 +453,8 @@ func run(ctx context.Context) error {
 	}
 
 	runID := time.Now().UTC().Format("20060102t150405")
-	if strings.TrimSpace(os.Getenv(evalBaseURLEnv)) == "" {
+	ephemeralCollection := strings.TrimSpace(os.Getenv(evalBaseURLEnv)) == ""
+	if ephemeralCollection {
 		cfg.Qdrant.Collection = fmt.Sprintf("%s_%s", evalCollectionPref, runID)
 	}
 
@@ -460,13 +464,24 @@ func run(ctx context.Context) error {
 	}
 	defer db.Close(pool)
 
-	baseURL, cleanup, serverMode, err := resolveBaseURL(cfg, pool)
+	if ephemeralCollection {
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if delErr := qdrant.NewClient(cfg.Qdrant).DeleteCollection(cleanupCtx, cfg.Qdrant.Collection); delErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: cleanup qdrant collection %s: %v\n", cfg.Qdrant.Collection, delErr)
+			}
+		}()
+	}
+
+	baseURL, cleanup, serverMode, caseTokens, err := resolveBaseURL(cfg, pool, dataset.Cases, runID)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	client := &demoClient{baseURL: baseURL, httpClient: &http.Client{Timeout: 60 * time.Second}}
+	externalToken := resolveExternalAuthToken(cfg)
+	client := &demoClient{baseURL: baseURL, bearerToken: externalToken, httpClient: &http.Client{Timeout: 60 * time.Second}}
 	judgeClient := llm.NewOpenAIClient(cfg.OpenAI)
 
 	report := evaluationReport{
@@ -489,7 +504,11 @@ func run(ctx context.Context) error {
 	}
 
 	for _, currentCase := range dataset.Cases {
-		caseRun, caseErr := evaluateCase(ctx, cfg, pool, client, judgeClient, runID, currentCase)
+		caseClient := client
+		if token, ok := caseTokens[currentCase.ID]; ok {
+			caseClient = &demoClient{baseURL: baseURL, bearerToken: token, httpClient: client.httpClient}
+		}
+		caseRun, caseErr := evaluateCase(ctx, cfg, pool, caseClient, judgeClient, runID, currentCase)
 		if caseErr != nil {
 			caseRun.Error = caseErr.Error()
 		}
@@ -673,16 +692,39 @@ func loadDataset() (evaluationDataset, error) {
 	return dataset, nil
 }
 
-func resolveBaseURL(cfg config.Config, pool *pgxpool.Pool) (string, func(), string, error) {
+func resolveBaseURL(cfg config.Config, pool *pgxpool.Pool, cases []evaluationCase, runID string) (string, func(), string, map[string]string, error) {
 	if baseURL := strings.TrimSpace(os.Getenv(evalBaseURLEnv)); baseURL != "" {
-		return strings.TrimRight(baseURL, "/"), func() {}, "external API", nil
+		return strings.TrimRight(baseURL, "/"), func() {}, "external API", nil, nil
 	}
 
 	embeddedCfg := cfg
 	embeddedCfg.App.Env = "development"
+	embeddedCfg.App.DisableDebugEndpoints = false
+	var caseTokens map[string]string
+	if embeddedCfg.Auth.Enabled {
+		caseTokens = make(map[string]string, len(cases))
+		tokens := append([]config.AuthTokenConfig(nil), embeddedCfg.Auth.Tokens...)
+		for _, currentCase := range cases {
+			subject := fmt.Sprintf("eval-%s-%s", normalizeID(currentCase.ID), runID)
+			token := fmt.Sprintf("eval-token-%s-%s", normalizeID(currentCase.ID), runID)
+			tokens = append(tokens, config.AuthTokenConfig{Subject: subject, Token: token})
+			caseTokens[currentCase.ID] = token
+		}
+		embeddedCfg.Auth.Tokens = tokens
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: cfg.Log.Level}))
 	server := httptest.NewServer(api.NewServer(embeddedCfg, logger, pool).Handler())
-	return server.URL, server.Close, "embedded development server", nil
+	return server.URL, server.Close, "embedded development server", caseTokens, nil
+}
+
+func resolveExternalAuthToken(cfg config.Config) string {
+	if token := strings.TrimSpace(os.Getenv(evalAuthTokenEnv)); token != "" {
+		return token
+	}
+	if cfg.Auth.Enabled && len(cfg.Auth.Tokens) > 0 {
+		return strings.TrimSpace(cfg.Auth.Tokens[0].Token)
+	}
+	return ""
 }
 
 func buildResponseRequest(currentCase evaluationCase, userExternalID, sessionID string, disableMemory bool) createResponseRequest {
@@ -1361,6 +1403,9 @@ func (c *demoClient) getDebugContext(ctx context.Context, sessionID string) (deb
 	if err != nil {
 		return debugContextResponse{}, err
 	}
+	if c.bearerToken != "" {
+		request.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {
 		return debugContextResponse{}, err
@@ -1387,6 +1432,9 @@ func (c *demoClient) doJSON(ctx context.Context, method, path string, requestBod
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if c.bearerToken != "" {
+		request.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
 
 	response, err := c.httpClient.Do(request)
 	if err != nil {

@@ -120,6 +120,18 @@ func (c *Client) EnsureCollection(ctx context.Context, collection string, vector
 	return err
 }
 
+func (c *Client) DeleteCollection(ctx context.Context, collection string) error {
+	if strings.TrimSpace(collection) == "" {
+		return nil
+	}
+	err := c.do(ctx, http.MethodDelete, "/collections/"+collection, nil, nil)
+	var response *responseError
+	if errors.As(err, &response) && response.statusCode == 404 && response.collectionNotFound {
+		return nil
+	}
+	return err
+}
+
 func (c *Client) UpsertPoint(ctx context.Context, collection string, point Point) error {
 	vector := map[string]any{
 		c.denseVector: point.DenseVector,

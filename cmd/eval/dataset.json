@@ -90,6 +90,32 @@
           "utility": 0.9,
           "belief_impact": 0.31,
           "confidence": 0.92
+        },
+        {
+          "key": "distractor_office_lunch_alex",
+          "raw_text": "Alex prefers vegetarian options when the team orders lunch on Thursdays.",
+          "summary": "Alex prefers vegetarian options for Thursday team lunches.",
+          "type": "person_preference",
+          "source": "eval.evaluation",
+          "people": ["Alex"],
+          "topics": ["team_logistics"],
+          "importance": 0.25,
+          "utility": 0.2,
+          "belief_impact": 0.05,
+          "confidence": 0.85
+        },
+        {
+          "key": "distractor_old_laptop_refresh",
+          "raw_text": "IT scheduled routine developer laptop battery checks for next quarter.",
+          "summary": "Routine developer laptop battery checks are scheduled for next quarter.",
+          "type": "topic_fact",
+          "source": "eval.evaluation",
+          "people": ["Sam"],
+          "topics": ["hardware_refresh"],
+          "importance": 0.2,
+          "utility": 0.2,
+          "belief_impact": 0.05,
+          "confidence": 0.8
         }
       ],
       "people_models": [
@@ -193,6 +219,32 @@
           "utility": 0.9,
           "belief_impact": 0.32,
           "confidence": 0.9
+        },
+        {
+          "key": "distractor_dana_conference_travel",
+          "raw_text": "Dana is attending an external design conference next month and asked for hotel receipts early.",
+          "summary": "Dana is attending an external design conference next month.",
+          "type": "topic_fact",
+          "source": "eval.evaluation",
+          "people": ["Dana"],
+          "topics": ["travel"],
+          "importance": 0.22,
+          "utility": 0.2,
+          "belief_impact": 0.05,
+          "confidence": 0.85
+        },
+        {
+          "key": "distractor_office_wifi_upgrade",
+          "raw_text": "Facilities replaced the third-floor guest Wi-Fi access points over the weekend.",
+          "summary": "Third-floor guest Wi-Fi access points were replaced over the weekend.",
+          "type": "topic_fact",
+          "source": "eval.evaluation",
+          "people": [],
+          "topics": ["office_network"],
+          "importance": 0.2,
+          "utility": 0.15,
+          "belief_impact": 0.05,
+          "confidence": 0.8
         }
       ],
       "people_models": [
@@ -286,6 +338,32 @@
           "utility": 0.9,
           "belief_impact": 0.21,
           "confidence": 0.9
+        },
+        {
+          "key": "distractor_priya_coffee_chat",
+          "raw_text": "Priya mentioned enjoying pour-over coffee during the quarterly social mixer.",
+          "summary": "Priya enjoys pour-over coffee at social mixers.",
+          "type": "person_preference",
+          "source": "eval.evaluation",
+          "people": ["Priya"],
+          "topics": ["social_events"],
+          "importance": 0.2,
+          "utility": 0.15,
+          "belief_impact": 0.05,
+          "confidence": 0.8
+        },
+        {
+          "key": "distractor_brand_color_palette",
+          "raw_text": "Marketing archived last year's conference banner templates in the shared drive.",
+          "summary": "Marketing archived last year's conference banner templates.",
+          "type": "topic_fact",
+          "source": "eval.evaluation",
+          "people": ["Jordan"],
+          "topics": ["brand_assets"],
+          "importance": 0.2,
+          "utility": 0.2,
+          "belief_impact": 0.05,
+          "confidence": 0.85
         }
       ],
       "people_models": [

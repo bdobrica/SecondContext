@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestLoadDataset(t *testing.T) {
 	dataset, err := loadDataset()
@@ -20,6 +25,27 @@ func TestLoadDataset(t *testing.T) {
 		if len(currentCase.ExpectedMemoryKeys) == 0 {
 			t.Fatalf("expected expected memory keys for case %s", currentCase.ID)
 		}
+		if len(currentCase.Memories) <= len(currentCase.ExpectedMemoryKeys) {
+			t.Fatalf("expected distractor memories in case %s so precision@5 discriminates", currentCase.ID)
+		}
+	}
+}
+
+func TestDemoClientSendsBearerToken(t *testing.T) {
+	var seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+
+	client := &demoClient{baseURL: srv.URL, bearerToken: "eval-secret", httpClient: srv.Client()}
+	if _, err := client.searchMemories(context.Background(), memorySearchRequest{Query: "test"}); err != nil {
+		t.Fatalf("searchMemories failed: %v", err)
+	}
+	if seenAuth != "Bearer eval-secret" {
+		t.Fatalf("expected Authorization header %q, got %q", "Bearer eval-secret", seenAuth)
 	}
 }
 

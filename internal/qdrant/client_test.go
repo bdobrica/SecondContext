@@ -71,3 +71,30 @@ func TestQdrantSearchLimit(t *testing.T) {
 		t.Fatal("SearchHybrid accepted excessive prefetch limit")
 	}
 }
+
+func TestQdrantDeleteCollectionIgnoresMissingCollection(t *testing.T) {
+	var seenMethod, seenPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		seenPath = r.URL.Path
+		if r.URL.Path == "/collections/missing" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"status":{"error":"Collection ` + "`missing`" + ` doesn't exist!"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"result":true,"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	client := &Client{baseURL: server.URL, httpClient: server.Client()}
+	if err := client.DeleteCollection(context.Background(), "eval_run_1"); err != nil {
+		t.Fatalf("DeleteCollection failed: %v", err)
+	}
+	if seenMethod != http.MethodDelete || seenPath != "/collections/eval_run_1" {
+		t.Fatalf("unexpected request %s %s", seenMethod, seenPath)
+	}
+	if err := client.DeleteCollection(context.Background(), "missing"); err != nil {
+		t.Fatalf("DeleteCollection should ignore missing collection, got %v", err)
+	}
+}
