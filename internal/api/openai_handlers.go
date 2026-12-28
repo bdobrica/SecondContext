@@ -62,6 +62,15 @@ func (s *Server) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, http.StatusBadRequest, "streaming is not implemented yet", "invalid_request_error", "unsupported_feature", "stream")
 		return
 	}
+	responseModel := strings.TrimSpace(request.Model)
+	if responseModel == "" {
+		responseModel = defaultPublicModel
+	}
+	upstreamModel, ok := validateRequestedModel(s.cfg.OpenAI.ChatModel, responseModel)
+	if !ok {
+		s.writeAPIError(w, r, http.StatusBadRequest, "unsupported model", "invalid_request_error", "invalid_model", "model")
+		return
+	}
 
 	metadata, err := s.resolveRequestMetadata(r.Context(), request.Metadata, request.User)
 	if err != nil {
@@ -103,12 +112,6 @@ func (s *Server) handleCreateResponse(w http.ResponseWriter, r *http.Request) {
 			messages = prependSystemMessage(messages, systemPrompt)
 		}
 	}
-
-	responseModel := request.Model
-	if responseModel == "" {
-		responseModel = defaultPublicModel
-	}
-	upstreamModel := resolveUpstreamModel(s.cfg.OpenAI.ChatModel, responseModel)
 
 	var session models.Session
 	if s.dbPool != nil {
@@ -509,6 +512,19 @@ func boolFromMap(values map[string]any, key string) bool {
 
 func requestDisablesMemory(request createResponseRequest) bool {
 	return request.DisableMemory || boolFromMap(request.Metadata, "disable_memory") || request.TemporaryChat || boolFromMap(request.Metadata, "temporary_chat")
+}
+
+func validateRequestedModel(defaultModel, requestedModel string) (string, bool) {
+	trimmed := strings.TrimSpace(requestedModel)
+	defaultTrimmed := strings.TrimSpace(defaultModel)
+	if trimmed == "" || trimmed == defaultPublicModel {
+		return defaultTrimmed, true
+	}
+	if defaultTrimmed != "" && trimmed == defaultTrimmed {
+		return defaultTrimmed, true
+	}
+
+	return "", false
 }
 
 func resolveUpstreamModel(defaultModel, requestedModel string) string {

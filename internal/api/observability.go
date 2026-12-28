@@ -80,7 +80,11 @@ func (o *observability) observeHTTPRequest(method, route string, statusCode int,
 		return
 	}
 
-	key := httpMetricKey{Method: strings.ToUpper(strings.TrimSpace(method)), Route: normalizePathLabel(route), Status: normalizeStatusCode(statusCode)}
+	routeLabel := strings.TrimSpace(route)
+	if routeLabel != "unmatched" {
+		routeLabel = normalizePathLabel(routeLabel)
+	}
+	key := httpMetricKey{Method: strings.ToUpper(strings.TrimSpace(method)), Route: routeLabel, Status: normalizeStatusCode(statusCode)}
 	durationSeconds := duration.Seconds()
 
 	o.mu.Lock()
@@ -262,7 +266,7 @@ func formatPrometheusLabels(labels map[string]string) string {
 }
 
 func escapePrometheusLabel(value string) string {
-	return strings.NewReplacer("\\", "\\\\", `"`, `\\"`, "\n", `\\n`).Replace(value)
+	return strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n").Replace(value)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {

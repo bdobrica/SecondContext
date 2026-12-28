@@ -41,7 +41,7 @@ func requestRouteLabel(r *http.Request) string {
 		}
 	}
 
-	return normalizePathLabel(r.URL.Path)
+	return "unmatched"
 }
 
 func normalizePathLabel(path string) string {

@@ -236,3 +236,27 @@ func TestHandleCreateResponseDisableMemory(t *testing.T) {
 		t.Fatalf("expected top-level request hints to remain in context packet, got %#v", packet)
 	}
 }
+
+func TestCreateResponseRejectsUnconfiguredModel(t *testing.T) {
+	fakeClient := &fakeLLMClient{response: llm.GenerateResponse{OutputText: "should not run"}}
+	server := NewServerWithClient(config.Config{
+		App:    config.AppConfig{Name: "salience-graph", Env: "test"},
+		Dev:    config.DevConfig{UserExternalID: "dev-user"},
+		OpenAI: config.OpenAIConfig{ChatModel: "gpt-4.1-mini"},
+	}, slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, fakeClient)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"o3-pro-unauthorized","input":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unconfigured model, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(fakeClient.requests) != 0 {
+		t.Fatalf("unconfigured model reached upstream LLM: %d calls", len(fakeClient.requests))
+	}
+	if !strings.Contains(rec.Body.String(), `"invalid_model"`) {
+		t.Fatalf("expected invalid_model error code, got %s", rec.Body.String())
+	}
+}

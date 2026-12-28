@@ -132,3 +132,41 @@ func TestRequestLoggingUsesTrustedForwardedClientIP(t *testing.T) {
 		t.Fatalf("expected trusted forwarded remote_ip, got %#v", payload)
 	}
 }
+
+func TestMetricsEscapesQuotesAndCollapsesUnmatchedRoutes(t *testing.T) {
+	if got := escapePrometheusLabel("a\"b\\c\nd"); got != `a\"b\\c\nd` {
+		t.Fatalf("escapePrometheusLabel() = %q, want %q", got, `a\"b\\c\nd`)
+	}
+
+	server := NewServerWithClient(config.Config{
+		App:    config.AppConfig{Name: "salience-graph", Env: "test"},
+		Auth:   config.AuthConfig{Enabled: true, Tokens: []config.AuthTokenConfig{{Subject: "metrics-user", Token: "metrics-token"}}},
+		HTTP:   config.HTTPConfig{MetricsEnabled: true, MetricsPath: "/metrics"},
+		OpenAI: config.OpenAIConfig{ChatModel: "gpt-4.1-mini"},
+	}, slog.New(slog.NewJSONHandler(bytes.NewBuffer(nil), nil)), nil, &fakeLLMClient{})
+
+	for _, path := range []string{"/%22", "/random-probe-alpha", "/random-probe-beta"} {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("path %s: expected 401, got %d", path, rec.Code)
+		}
+	}
+
+	metricsReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	metricsReq.Header.Set(authorizationHeaderName, "Bearer metrics-token")
+	metricsRec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(metricsRec, metricsReq)
+	if metricsRec.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d", metricsRec.Code)
+	}
+	body := metricsRec.Body.String()
+	if !strings.Contains(body, `second_context_http_requests_total{method="GET",route="unmatched",status="401"} 3`) {
+		t.Fatalf("expected collapsed unmatched route metric, got:\n%s", body)
+	}
+	for _, forbidden := range []string{"random-probe-alpha", "random-probe-beta", `route="/\\""`} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("metrics leaked uncollapsed or malformed label %q:\n%s", forbidden, body)
+		}
+	}
+}

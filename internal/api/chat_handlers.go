@@ -82,6 +82,11 @@ func (s *Server) handleChatCompletion(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, 503, "chat completion provider unavailable", "server_error", "chat_unavailable", "")
 		return
 	}
+	upstreamModel, ok := validateRequestedModel(s.cfg.OpenAI.ChatModel, request.upstream.Model)
+	if !ok {
+		s.writeAPIError(w, r, http.StatusBadRequest, "unsupported model", "invalid_request_error", "invalid_model", "model")
+		return
+	}
 	// Retrieval uses the supplied text view; the original messages (including tool
 	// blocks, nulls and whitespace) remain intact and in order in the model input.
 	packet, err := s.buildResponseContext(r.Context(), request.context, metadata, request.text)
@@ -96,7 +101,7 @@ func (s *Server) handleChatCompletion(w http.ResponseWriter, r *http.Request) {
 		messages = append([]json.RawMessage{instruction}, messages...)
 	}
 	request.upstream.Body["messages"], _ = json.Marshal(messages)
-	request.upstream.Model = resolveUpstreamModel(s.cfg.OpenAI.ChatModel, request.upstream.Model)
+	request.upstream.Model = upstreamModel
 	request.upstream.Body["model"], _ = json.Marshal(request.upstream.Model)
 	if deadline, ok := r.Context().Deadline(); ok {
 		_ = http.NewResponseController(w).SetWriteDeadline(deadline)
