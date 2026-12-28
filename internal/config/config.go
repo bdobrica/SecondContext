@@ -1,9 +1,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -39,8 +42,9 @@ type KnowledgeConfig struct {
 }
 
 type AppConfig struct {
-	Name string
-	Env  string
+	Name                  string
+	Env                   string
+	DisableDebugEndpoints bool
 }
 
 type AuthConfig struct {
@@ -163,6 +167,13 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	appEnv := getEnv("APP_ENV", "development")
+	debugEndpointsEnabled, err := parseBool("DEBUG_ENDPOINTS_ENABLED", IsDevelopmentLikeEnv(appEnv))
+	if err != nil {
+		return Config{}, err
+	}
+	if !IsDevelopmentLikeEnv(appEnv) && debugEndpointsEnabled {
+		return Config{}, fmt.Errorf("DEBUG_ENDPOINTS_ENABLED=true is not permitted outside development environments")
+	}
 	if !IsDevelopmentLikeEnv(appEnv) && !authEnabled {
 		return Config{}, fmt.Errorf("AUTH_ENABLED=true is required outside development environments")
 	}
@@ -255,8 +266,9 @@ func Load() (Config, error) {
 		Knowledge: knowledge,
 		History:   history,
 		App: AppConfig{
-			Name: getEnv("APP_NAME", "second-context"),
-			Env:  appEnv,
+			Name:                  getEnv("APP_NAME", "second-context"),
+			Env:                   appEnv,
+			DisableDebugEndpoints: !debugEndpointsEnabled,
 		},
 		Auth: AuthConfig{
 			Enabled:       authEnabled,
@@ -328,20 +340,62 @@ func IsDevelopmentLikeEnv(environment string) bool {
 	}
 }
 
+var urlCredentialsPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@`)
+
 func (c PostgresConfig) ConnectionString() string {
 	if strings.TrimSpace(c.DSN) != "" {
 		return c.DSN
 	}
 
-	return fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		c.User,
-		c.Password,
-		c.Host,
-		c.Port,
-		c.Database,
-		c.SSLMode,
-	)
+	host := c.Host
+	if c.Port > 0 {
+		host = net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	}
+	var userInfo *url.Userinfo
+	if c.Password != "" {
+		userInfo = url.UserPassword(c.User, c.Password)
+	} else if c.User != "" {
+		userInfo = url.User(c.User)
+	}
+	query := url.Values{}
+	if strings.TrimSpace(c.SSLMode) != "" {
+		query.Set("sslmode", c.SSLMode)
+	}
+	uri := &url.URL{
+		Scheme:   "postgres",
+		User:     userInfo,
+		Host:     host,
+		Path:     "/" + c.Database,
+		RawQuery: query.Encode(),
+	}
+	return uri.String()
+}
+
+// RedactURLSecrets strips embedded userinfo credentials from URLs in diagnostic strings.
+func RedactURLSecrets(message string) string {
+	return urlCredentialsPattern.ReplaceAllString(message, "${1}[REDACTED]@")
+}
+
+// SanitizeError removes embedded URL credentials (including from *url.Error values)
+// while preserving non-URL error identities for errors.Is / errors.As.
+func SanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: RedactURLSecrets(urlErr.URL),
+			Err: SanitizeError(urlErr.Err),
+		}
+	}
+	raw := err.Error()
+	redacted := RedactURLSecrets(raw)
+	if redacted == raw {
+		return err
+	}
+	return errors.New(redacted)
 }
 
 func getEnv(key, fallback string) string {

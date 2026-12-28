@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -185,8 +187,82 @@ func TestLoadRequiresAuthOutsideDevelopment(t *testing.T) {
 
 	t.Setenv("AUTH_ENABLED", "true")
 	t.Setenv("AUTH_BEARER_TOKENS", "user-a=secret-token-a")
-	if _, err := Load(); err != nil {
+	cfg, err := Load()
+	if err != nil {
 		t.Fatalf("expected production with auth enabled to succeed, got %v", err)
+	}
+	if !cfg.App.DisableDebugEndpoints {
+		t.Fatalf("expected production to disable debug endpoints")
+	}
+
+	t.Setenv("DEBUG_ENDPOINTS_ENABLED", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DEBUG_ENDPOINTS_ENABLED") {
+		t.Fatalf("expected production with DEBUG_ENDPOINTS_ENABLED=true to fail, got %v", err)
+	}
+}
+
+func TestPostgresConnectionStringEscapesSpecialCharacters(t *testing.T) {
+	cfg := PostgresConfig{
+		User:     "app:user@org",
+		Password: "p@ss#w?rd:/% space",
+		Host:     "db.internal",
+		Port:     5432,
+		Database: "second/context",
+		SSLMode:  "verify-full",
+	}
+	got := cfg.ConnectionString()
+	parsed, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", got, err)
+	}
+	if parsed.Scheme != "postgres" || parsed.Host != "db.internal:5432" {
+		t.Fatalf("unexpected scheme/host: %s", got)
+	}
+	if parsed.User.Username() != cfg.User {
+		t.Fatalf("username = %q, want %q", parsed.User.Username(), cfg.User)
+	}
+	password, ok := parsed.User.Password()
+	if !ok || password != cfg.Password {
+		t.Fatalf("password = %q (%t), want %q", password, ok, cfg.Password)
+	}
+	if strings.TrimPrefix(parsed.Path, "/") != cfg.Database {
+		t.Fatalf("database = %q, want %q", parsed.Path, cfg.Database)
+	}
+	if parsed.Query().Get("sslmode") != "verify-full" {
+		t.Fatalf("sslmode = %q", parsed.Query().Get("sslmode"))
+	}
+
+	ipv6 := PostgresConfig{User: "postgres", Host: "::1", Port: 5432, Database: "db", SSLMode: "disable"}
+	if ipv6URI := ipv6.ConnectionString(); !strings.Contains(ipv6URI, "[::1]:5432") {
+		t.Fatalf("expected bracketed IPv6 host, got %q", ipv6URI)
+	}
+
+	explicit := PostgresConfig{DSN: "postgres://custom@host/db"}
+	if explicit.ConnectionString() != explicit.DSN {
+		t.Fatalf("explicit DSN not preserved: %q", explicit.ConnectionString())
+	}
+}
+
+func TestSanitizeErrorRedactsURLCredentials(t *testing.T) {
+	secret := "s3cr#t-pw"
+	rawErr := &url.Error{
+		Op:  "parse",
+		URL: "postgres://admin:" + secret + "@db.internal:5432/app?sslmode=disable",
+		Err: errors.New("invalid port"),
+	}
+	sanitized := SanitizeError(rawErr)
+	if strings.Contains(sanitized.Error(), secret) {
+		t.Fatalf("sanitized error leaked password: %v", sanitized)
+	}
+	var urlErr *url.Error
+	if !errors.As(sanitized, &urlErr) || strings.Contains(urlErr.URL, secret) {
+		t.Fatalf("sanitized url.Error leaked secret: %#v", urlErr)
+	}
+
+	plain := errors.New("connect failed: postgres://user:" + secret + "@localhost:5432/db")
+	sanitizedPlain := SanitizeError(plain)
+	if strings.Contains(sanitizedPlain.Error(), secret) || !strings.Contains(sanitizedPlain.Error(), "[REDACTED]@localhost:5432/db") {
+		t.Fatalf("unexpected redacted error: %v", sanitizedPlain)
 	}
 }
 

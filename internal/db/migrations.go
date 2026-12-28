@@ -85,7 +85,7 @@ func hasMeetingNoteCaptures(cfg config.PostgresConfig) (bool, error) {
 	defer cancel()
 	conn, err := pgx.Connect(ctx, cfg.ConnectionString())
 	if err != nil {
-		return false, err
+		return false, config.SanitizeError(err)
 	}
 	defer func() {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -130,7 +130,7 @@ func newMigrator(cfg config.PostgresConfig, migrationsDir string) (*migrate.Migr
 
 	m, err := migrate.New("file://"+resolvedDir, cfg.ConnectionString())
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 
 	return m, nil

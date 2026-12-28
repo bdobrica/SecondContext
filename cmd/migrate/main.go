@@ -20,7 +20,7 @@ func main() {
 
 	cfg, err := config.Load()
 	if err != nil {
-		fatalf("load config: %v", err)
+		fatalf("load config: %v", config.SanitizeError(err))
 	}
 	cfg.Postgres.Enabled = true
 
@@ -32,7 +32,7 @@ func main() {
 	switch os.Args[1] {
 	case "up":
 		if err := db.RunMigrationsUp(cfg.Postgres, migrationsDir); err != nil {
-			fatalf("migrate up: %v", err)
+			fatalf("migrate up: %v", config.SanitizeError(err))
 		}
 		fmt.Println("migrations applied")
 	case "down":
@@ -46,7 +46,7 @@ func main() {
 		}
 
 		if err := db.RunMigrationsDown(cfg.Postgres, migrationsDir, steps); err != nil {
-			fatalf("migrate down: %v", err)
+			fatalf("migrate down: %v", config.SanitizeError(err))
 		}
 		fmt.Printf("rolled back %d migration step(s)\n", steps)
 	case "version":
@@ -56,7 +56,7 @@ func main() {
 				fmt.Println("no migrations applied")
 				return
 			}
-			fatalf("migration version: %v", err)
+			fatalf("migration version: %v", config.SanitizeError(err))
 		}
 
 		fmt.Printf("version=%d dirty=%t\n", version, dirty)
@@ -69,7 +69,7 @@ func main() {
 			fatalf("invalid force version %q", os.Args[2])
 		}
 		if err := db.ForceMigrationVersion(cfg.Postgres, migrationsDir, version); err != nil {
-			fatalf("migrate force: %v", err)
+			fatalf("migrate force: %v", config.SanitizeError(err))
 		}
 		fmt.Printf("forced migration version=%d dirty=false\n", version)
 	default:

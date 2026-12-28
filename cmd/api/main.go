@@ -21,7 +21,7 @@ func main() {
 
 	cfg, err := config.Load()
 	if err != nil {
-		slog.Error("load config", "error", err)
+		slog.Error("load config", "error", config.SanitizeError(err))
 		os.Exit(1)
 	}
 
@@ -30,7 +30,7 @@ func main() {
 
 	dbPool, err := db.Open(ctx, cfg.Postgres)
 	if err != nil {
-		logger.Error("connect postgres", "error", err)
+		logger.Error("connect postgres", "error", config.SanitizeError(err))
 		os.Exit(1)
 	}
 	defer db.Close(dbPool)

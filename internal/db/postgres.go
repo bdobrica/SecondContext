@@ -14,7 +14,7 @@ func Open(ctx context.Context, cfg config.PostgresConfig) (*pgxpool.Pool, error)
 
 	poolConfig, err := pgxpool.ParseConfig(cfg.ConnectionString())
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 
 	poolConfig.MaxConns = cfg.MaxConns
@@ -22,12 +22,12 @@ func Open(ctx context.Context, cfg config.PostgresConfig) (*pgxpool.Pool, error)
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 
 	return pool, nil
