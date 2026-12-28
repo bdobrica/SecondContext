@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/bdobrica/SecondContext/internal/config"
+	"github.com/bdobrica/SecondContext/internal/knowledge"
 	"github.com/bdobrica/SecondContext/internal/llm"
 	"github.com/bdobrica/SecondContext/internal/prompts"
 )
@@ -80,24 +81,42 @@ func (s *Service) Generate(ctx context.Context, model string, packet *prompts.Co
 			return Result{}, parseErr
 		}
 		finalResponse = repairResponse
+		finalResponse.Usage.InputTokens += response.Usage.InputTokens
+		finalResponse.Usage.OutputTokens += response.Usage.OutputTokens
+		finalResponse.Usage.TotalTokens += response.Usage.TotalTokens
 		plan, err = parsePlan(repairResponse.OutputText)
 		if err != nil {
 			return Result{}, err
 		}
 	}
 
-	normalizePlan(&plan)
 	rendered := RenderPlan(packet, plan)
 	finalResponse.OutputText = rendered
 
 	return Result{Plan: plan, OutputText: rendered, LLMResponse: finalResponse}, nil
 }
 
+func stripCodeFence(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	if newline := strings.IndexByte(trimmed, '\n'); newline >= 0 {
+		trimmed = trimmed[newline+1:]
+	} else {
+		return trimmed
+	}
+	trimmed = strings.TrimSpace(trimmed)
+	trimmed = strings.TrimSuffix(trimmed, "```")
+	return strings.TrimSpace(trimmed)
+}
+
 func parsePlan(raw string) (Plan, error) {
 	var plan Plan
-	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &plan); err != nil {
+	if err := json.Unmarshal([]byte(stripCodeFence(raw)), &plan); err != nil {
 		return Plan{}, err
 	}
+	normalizePlan(&plan)
 	if len(plan.Strategies) == 0 {
 		return Plan{}, fmt.Errorf("scenario plan contained no strategies")
 	}
@@ -325,6 +344,9 @@ func hasStrategy(strategies []Strategy, id string) bool {
 }
 
 func findStrategy(strategies []Strategy, id string) Strategy {
+	if len(strategies) == 0 {
+		return Strategy{}
+	}
 	for _, strategy := range strategies {
 		if strategy.ID == id {
 			return strategy
@@ -348,7 +370,7 @@ func summarizeSentence(value string) string {
 	if len(trimmed) <= 120 {
 		return trimmed
 	}
-	return trimmed[:117] + "..."
+	return knowledge.ClipUTF8(trimmed, 117) + "..."
 }
 
 func packetMode(packet *prompts.ContextPacket) prompts.ResponseMode {

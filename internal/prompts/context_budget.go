@@ -55,9 +55,32 @@ func ApplyContextBudgets(p *ContextPacket) {
 			p.OmittedKnowledge++
 		}
 	}
-	for len(p.MemoryContext) > 0 && len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
+	for len(p.MemoryContext) > 1 && len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
 		p.MemoryContext = p.MemoryContext[:len(p.MemoryContext)-1]
 		p.OmittedMemories++
+	}
+	if len(p.MemoryContext) == 1 && len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
+		for len(p.MemoryContext[0].Relations) > 0 && len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
+			p.MemoryContext[0].Relations = p.MemoryContext[0].Relations[:len(p.MemoryContext[0].Relations)-1]
+		}
+		if len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
+			summary := p.MemoryContext[0].Summary
+			low, high := 0, len(summary)
+			for low < high {
+				mid := (low + high + 1) / 2
+				p.MemoryContext[0].Summary = knowledge.ClipUTF8(summary, mid)
+				if len(buildMemorySection(p)) <= sectionTokenBudgets["memory"] {
+					low = mid
+				} else {
+					high = mid - 1
+				}
+			}
+			p.MemoryContext[0].Summary = knowledge.ClipUTF8(summary, low)
+		}
+		if p.MemoryContext[0].Summary == "" || len(buildMemorySection(p)) > sectionTokenBudgets["memory"] {
+			p.MemoryContext = nil
+			p.OmittedMemories++
+		}
 	}
 	trimLines(&p.PeopleContext, sectionTokenBudgets["people"], func() string { return buildPeopleSection(p) })
 	trimLines(&p.TopicContext, sectionTokenBudgets["topics"], func() string { return buildTopicSection(p) })

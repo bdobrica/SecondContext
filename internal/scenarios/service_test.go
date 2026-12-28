@@ -1,11 +1,38 @@
 package scenarios
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/bdobrica/SecondContext/internal/config"
+	"github.com/bdobrica/SecondContext/internal/llm"
 	"github.com/bdobrica/SecondContext/internal/prompts"
 )
+
+type stubScenarioLLM struct {
+	responses []llm.GenerateResponse
+	calls     int
+}
+
+func (s *stubScenarioLLM) Generate(context.Context, llm.GenerateRequest) (llm.GenerateResponse, error) {
+	if s.calls >= len(s.responses) {
+		return llm.GenerateResponse{}, nil
+	}
+	resp := s.responses[s.calls]
+	s.calls++
+	return resp, nil
+}
+
+func (s *stubScenarioLLM) Embed(context.Context, llm.EmbedRequest) (llm.EmbedResponse, error) {
+	return llm.EmbedResponse{}, nil
+}
+
+func (s *stubScenarioLLM) Chat(context.Context, llm.ChatRequest, func(json.RawMessage) error) (llm.ChatResult, error) {
+	return llm.ChatResult{}, nil
+}
 
 func TestRenderPlanRiskSummaryUsesExecutiveSummaryFormat(t *testing.T) {
 	plan := Plan{
@@ -108,5 +135,47 @@ func TestRenderPlanKeepsLikelihoodsForNonSummaryAdvice(t *testing.T) {
 
 	if !strings.Contains(output, "Recommended approach:") || !strings.Contains(output, "likelihood 79%") {
 		t.Fatalf("expected standard communication-advice rendering with likelihood, got %s", output)
+	}
+}
+
+func TestServiceGenerateRepairsBlankStrategiesAndHandlesFencedJSON(t *testing.T) {
+	packet := &prompts.ContextPacket{Mode: prompts.ResponseModeCommunicationAdvice, Goal: "get_review"}
+
+	// Blank/drifted strategy fields must trigger repair instead of panicking on strategies[0],
+	// and usage from both calls must be accumulated.
+	repairing := &stubScenarioLLM{responses: []llm.GenerateResponse{
+		{OutputText: `{"strategies":[{"title":"WrongKey","draft":"Ignored"}]}`, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}},
+		{OutputText: `{"strategies":[{"id":"s1","label":"Scoped ask","message_draft":"Please review the API section."}]}`, Usage: llm.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}},
+	}}
+	res, err := NewService(config.Config{}, repairing).Generate(context.Background(), "test-model", packet, "")
+	if err != nil {
+		t.Fatalf("expected repair to succeed, got %v", err)
+	}
+	if repairing.calls != 2 || res.LLMResponse.Usage.TotalTokens != 45 {
+		t.Fatalf("unexpected calls/usage: calls=%d usage=%+v", repairing.calls, res.LLMResponse.Usage)
+	}
+
+	// Persistent blank strategies must return an error rather than panicking.
+	alwaysBlank := &stubScenarioLLM{responses: []llm.GenerateResponse{
+		{OutputText: `{"strategies":[{}]}`},
+		{OutputText: `{"strategies":[{}]}`},
+	}}
+	if _, err := NewService(config.Config{}, alwaysBlank).Generate(context.Background(), "test-model", packet, ""); err == nil {
+		t.Fatal("expected error for blank strategies after repair")
+	}
+
+	// Markdown-fenced valid JSON should parse directly without a repair call.
+	fenced := &stubScenarioLLM{responses: []llm.GenerateResponse{
+		{OutputText: "```json\n{\"strategies\":[{\"id\":\"s1\",\"label\":\"Direct\",\"message_draft\":\"Hi Alex.\"}]}\n```"},
+	}}
+	if _, err := NewService(config.Config{}, fenced).Generate(context.Background(), "test-model", packet, ""); err != nil || fenced.calls != 1 {
+		t.Fatalf("expected fenced JSON parsed in 1 call, calls=%d err=%v", fenced.calls, err)
+	}
+
+	// RenderPlan and summarizeSentence must remain panic-free and UTF-8 safe.
+	_ = RenderPlan(packet, Plan{})
+	summary := summarizeSentence(strings.Repeat("日本語", 60))
+	if !utf8.ValidString(summary) {
+		t.Fatalf("summarizeSentence produced invalid UTF-8: %q", summary)
 	}
 }

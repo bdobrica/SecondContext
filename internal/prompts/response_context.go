@@ -146,6 +146,9 @@ func buildGoalSection(packet *ContextPacket) string {
 
 func buildMemorySection(packet *ContextPacket) string {
 	if len(packet.MemoryContext) == 0 {
+		if packet.OmittedMemories > 0 {
+			return fmt.Sprintf("Memory context:\n- %d relevant memories were omitted to fit the prompt budget.", packet.OmittedMemories)
+		}
 		return "Memory context:\n- No relevant memories were retrieved."
 	}
 
