@@ -61,3 +61,31 @@ func TestSharedKnowledgeConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestKnowledgePrivateTokenShortcut(t *testing.T) {
+	t.Setenv("KNOWLEDGE_ENABLED", "true")
+	t.Setenv("KNOWLEDGE_URL", "http://knowledge:8090")
+	t.Setenv("KNOWLEDGE_TIMEOUT", "5s")
+	t.Setenv("KNOWLEDGE_LIMIT", "4")
+	t.Setenv("KNOWLEDGE_SUBJECT_TOKENS", "")
+	t.Setenv("KNOWLEDGE_PRIVATE_TOKEN", "private-user-token-1234")
+	t.Setenv("KNOWLEDGE_SHARED_TOKEN", "shared-corpus-token-5678")
+	t.Setenv("DEV_USER_EXTERNAL_ID", "dev-user")
+
+	c, err := loadKnowledgeConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(c.Tokens) != 1 || c.Tokens[0].Subject != "dev-user" || c.Tokens[0].Token != "private-user-token-1234" {
+		t.Fatalf("unexpected private token mapping: %+v", c.Tokens)
+	}
+	if c.SharedToken != "shared-corpus-token-5678" {
+		t.Fatalf("unexpected shared token: %q", c.SharedToken)
+	}
+
+	// Shared and private must still be distinct.
+	t.Setenv("KNOWLEDGE_SHARED_TOKEN", "private-user-token-1234")
+	if _, err = loadKnowledgeConfig(); err == nil {
+		t.Fatal("expected error when shared and private tokens match")
+	}
+}

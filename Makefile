@@ -1,6 +1,10 @@
 GO ?= go
+COMPOSE_ALL = docker compose -f docker-compose.yml -f docker-compose.knowledge.yml --profile knowledge
+KNOWLEDGE_CLI = services/knowledge-bootstrap/.venv/bin/knowledge-bootstrap
 
-.PHONY: run test test-unit test-integration test-docker fmt-check vet verify build docker-up docker-down docker-logs migrate-up migrate-down migrate-version seed-dev-user demo eval
+.PHONY: run test test-unit test-integration test-docker fmt-check vet verify build \
+	up down logs check-config books-ingest books-ingest-dir books-list books-search \
+	docker-up docker-down docker-logs migrate-up migrate-down migrate-version seed-dev-user demo eval
 
 run:
 	$(GO) run ./cmd/api
@@ -29,6 +33,36 @@ verify: fmt-check vet test-unit test-integration
 build:
 	$(GO) build -o bin/api ./cmd/api
 
+# Everyday stack management (uses the single root .env)
+up:
+	$(COMPOSE_ALL) up -d --build --wait
+
+down:
+	$(COMPOSE_ALL) down --remove-orphans
+
+logs:
+	$(COMPOSE_ALL) logs -f api knowledge
+
+check-config:
+	python3 ./scripts/check-config.py
+
+# Common knowledge book management shortcuts (auto-loads root .env)
+books-ingest:
+	@test -n "$(FILE)" || (echo "Usage: make books-ingest FILE=/path/to/book.epub" >&2; exit 2)
+	@bash -c 'set -a && source .env && set +a && $(KNOWLEDGE_CLI) ingest "$(FILE)" --wait'
+
+books-ingest-dir:
+	@test -n "$(DIR)" || (echo "Usage: make books-ingest-dir DIR=/path/to/books" >&2; exit 2)
+	@bash -c 'set -a && source .env && set +a && $(KNOWLEDGE_CLI) ingest-dir "$(DIR)" --wait'
+
+books-list:
+	@bash -c 'set -a && source .env && set +a && $(KNOWLEDGE_CLI) list'
+
+books-search:
+	@test -n "$(Q)" || (echo "Usage: make books-search Q=\"your question\"" >&2; exit 2)
+	@bash -c 'set -a && source .env && set +a && $(KNOWLEDGE_CLI) search "$(Q)"'
+
+# Legacy gateway-only compose targets
 docker-up:
 	docker compose up --build
 

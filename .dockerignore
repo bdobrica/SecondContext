@@ -9,3 +9,5 @@
 !internal/**
 !migrations/
 !migrations/*.sql
+!config/
+!config/*.json

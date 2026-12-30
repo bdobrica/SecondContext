@@ -40,6 +40,15 @@ func loadKnowledgeConfig() (KnowledgeConfig, error) {
 	if err != nil {
 		return c, fmt.Errorf("KNOWLEDGE_SUBJECT_TOKENS requires unique subject=token entries")
 	}
+	if len(c.Tokens) == 0 {
+		if privateToken := getEnv("KNOWLEDGE_PRIVATE_TOKEN", ""); privateToken != "" {
+			if strings.ContainsAny(privateToken, "\r\n\t ") {
+				return c, fmt.Errorf("KNOWLEDGE_PRIVATE_TOKEN contains an invalid bearer credential")
+			}
+			devSubject := getEnv("DEV_USER_EXTERNAL_ID", "dev-user")
+			c.Tokens = []AuthTokenConfig{{Subject: devSubject, Token: privateToken}}
+		}
+	}
 	c.SharedToken = getEnv("KNOWLEDGE_SHARED_TOKEN", "")
 	if strings.ContainsAny(c.SharedToken, "\r\n\t ") {
 		return c, fmt.Errorf("KNOWLEDGE_SHARED_TOKEN contains an invalid bearer credential")

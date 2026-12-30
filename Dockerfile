@@ -23,6 +23,7 @@ COPY --from=builder /out/api /app/api
 COPY --from=builder /out/migrate /app/migrate
 COPY --from=builder /out/historyeval /app/historyeval
 COPY --from=builder /src/migrations/*.sql /app/migrations/
+COPY --from=builder /src/config /app/config
 
 USER secondcontext
 

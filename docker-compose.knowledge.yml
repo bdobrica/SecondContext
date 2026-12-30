@@ -1,16 +1,65 @@
-# Optional add-on to docker-compose.yml. The normal SecondContext stack is unchanged.
+# Optional add-on to docker-compose.yml. Reads from the single root .env file
+# (services/knowledge-bootstrap/.env is optional for standalone overrides).
+x-knowledge-env: &knowledge-env
+  KNOWLEDGE_DATABASE_URL: ${KNOWLEDGE_DATABASE_URL:-postgresql+psycopg://${KNOWLEDGE_DB_USER:-knowledge_bootstrap}:${KNOWLEDGE_DB_PASSWORD:-knowledge_bootstrap}@postgres:5432/${KNOWLEDGE_DB_NAME:-knowledge_bootstrap}}
+  KNOWLEDGE_QDRANT_URL: http://qdrant:6333
+  KNOWLEDGE_QDRANT_COLLECTION: ${KNOWLEDGE_QDRANT_COLLECTION:-knowledge_chunks}
+  KNOWLEDGE_EMBEDDING_BASE_URL: ${KNOWLEDGE_EMBEDDING_BASE_URL:-${OPENAI_BASE_URL:-https://api.openai.com/v1}}
+  KNOWLEDGE_EMBEDDING_API_KEY: ${KNOWLEDGE_EMBEDDING_API_KEY:-${OPENAI_API_KEY}}
+  KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}}
+  KNOWLEDGE_EXTRACTION_BASE_URL: ${KNOWLEDGE_EXTRACTION_BASE_URL:-${OPENAI_BASE_URL:-https://api.openai.com/v1}}
+  KNOWLEDGE_EXTRACTION_API_KEY: ${KNOWLEDGE_EXTRACTION_API_KEY:-${OPENAI_API_KEY}}
+  KNOWLEDGE_EXTRACTION_MODEL: ${KNOWLEDGE_EXTRACTION_MODEL:-${LEARNING_MODEL:-${OPENAI_CHAT_MODEL:-gpt-4.1-mini}}}
+  KNOWLEDGE_INGEST_PROFILE: ${KNOWLEDGE_INGEST_PROFILE:-standard}
+
 services:
+  knowledge-db-init:
+    profiles: [knowledge]
+    image: postgres:16-alpine
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      SUPERUSER: ${POSTGRES_USER:-postgres}
+      KDB_USER: ${KNOWLEDGE_DB_USER:-knowledge_bootstrap}
+      KDB_PASSWORD: ${KNOWLEDGE_DB_PASSWORD:-knowledge_bootstrap}
+      KDB_NAME: ${KNOWLEDGE_DB_NAME:-knowledge_bootstrap}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        psql -h postgres -U "$$SUPERUSER" -d postgres -v ON_ERROR_STOP=1 -v kuser="$$KDB_USER" -v kpass="$$KDB_PASSWORD" <<'SQL'
+        SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'kuser', :'kpass')
+        WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'kuser')\gexec
+        SQL
+        psql -h postgres -U "$$SUPERUSER" -d postgres -v ON_ERROR_STOP=1 -v kuser="$$KDB_USER" -v kdb="$$KDB_NAME" <<'SQL'
+        SELECT format('CREATE DATABASE %I OWNER %I', :'kdb', :'kuser')
+        WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'kdb')\gexec
+        SQL
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   knowledge-migrate:
     profiles: [knowledge]
     image: secondcontext-knowledge-bootstrap:local
     build:
       context: ./services/knowledge-bootstrap
     env_file:
-      - ./services/knowledge-bootstrap/.env
+      - path: .env
+        required: true
+      - path: ./services/knowledge-bootstrap/.env
+        required: false
+    environment:
+      <<: *knowledge-env
     command: ["/app/.venv/bin/alembic", "upgrade", "head"]
     depends_on:
-      postgres:
-        condition: service_healthy
+      knowledge-db-init:
+        condition: service_completed_successfully
+    restart: "no"
 
   knowledge:
     profiles: [knowledge]
@@ -18,7 +67,12 @@ services:
     build:
       context: ./services/knowledge-bootstrap
     env_file:
-      - ./services/knowledge-bootstrap/.env
+      - path: .env
+        required: true
+      - path: ./services/knowledge-bootstrap/.env
+        required: false
+    environment:
+      <<: *knowledge-env
     depends_on:
       knowledge-migrate:
         condition: service_completed_successfully
