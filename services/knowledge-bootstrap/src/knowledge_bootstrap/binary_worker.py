@@ -14,7 +14,7 @@ def main():
     cpu = math.ceil(limits["parser_timeout_seconds"]) + 1
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
-    output = limits["max_normalized_bytes"] + 65_536
+    output = limits["max_normalized_bytes"] * 4 + 262_144
     resource.setrlimit(resource.RLIMIT_FSIZE, (output, output))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))

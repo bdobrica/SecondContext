@@ -43,9 +43,11 @@ def _parser_slot(limit: int, timeout: float | None = None):
             _ACTIVE_PARSERS -= 1
             _PARSER_COND.notify()
 
+
 MIME_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "epub": "application/epub+zip",
 }
 LIMIT_FIELDS = (
     "max_file_bytes",
@@ -64,27 +66,48 @@ LIMIT_FIELDS = (
 )
 
 
-def select_upload_format(data: bytes, filename: str, mime: str | None, override: str) -> str:
-    """Signatures select binary candidates; conflicting PDF/DOCX hints are rejected.
+def _detect_zip_binary(data: bytes, extension: str, mime: str, override: str) -> str:
+    """Distinguish EPUB and DOCX ZIP containers without unpacking inside the API process."""
+    # Standard uncompressed EPUB mimetype header: 30-byte header + mimetype entry.
+    if len(data) >= 58 and data[30:58] == b"mimetypeapplication/epub+zip":
+        return "epub"
+    # Lightweight member-name signature check for compressed/non-standard EPUBs vs DOCX.
+    has_epub_marker = (
+        b"META-INF/container.xml" in data[:65536] or b"application/epub+zip" in data[:4096]
+    )
+    has_docx_marker = b"word/document.xml" in data[:65536] or b"[Content_Types].xml" in data[:65536]
+    if has_epub_marker and not has_docx_marker:
+        return "epub"
+    if has_docx_marker and not has_epub_marker:
+        return "docx"
+    if "epub" in {extension, override} or mime == MIME_TYPES["epub"]:
+        return "epub"
+    return "docx"
 
-    ZIP signatures are only candidates. Full DOCX package validation belongs to the
+
+def select_upload_format(data: bytes, filename: str, mime: str | None, override: str) -> str:
+    """Signatures select binary candidates; conflicting PDF/DOCX/EPUB hints are rejected.
+
+    ZIP signatures are only candidates. Full DOCX/EPUB package validation belongs to the
     isolated worker. Generic/text MIME and suffixes remain untrusted provenance.
     """
+    extension = filename.rsplit(".", 1)[-1].lower()
+    mime = (mime or "").split(";", 1)[0].strip().lower()
     actual = (
         "pdf"
         if data.startswith(b"%PDF-")
-        else "docx"
+        else _detect_zip_binary(data, extension, mime, override)
         if data[:4] in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}
         else None
     )
-    extension = filename.rsplit(".", 1)[-1].lower()
-    mime = (mime or "").split(";", 1)[0].strip().lower()
     hints = {extension} & MIME_TYPES.keys()
     hints.update(fmt for fmt, content_type in MIME_TYPES.items() if mime == content_type)
     if override in MIME_TYPES:
         hints.add(override)
     if hints and (actual is None or hints != {actual}):
-        raise ParseError("file_type_mismatch", "File bytes do not match the PDF/DOCX format hints")
+        raise ParseError(
+            "file_type_mismatch", "File bytes do not match the PDF/DOCX/EPUB format hints"
+        )
     if actual and override not in {"auto", actual}:
         raise ParseError(
             "file_type_mismatch", "Binary file bytes conflict with the format override"
@@ -104,7 +127,7 @@ def parse_binary(
     if len(data) > settings.max_file_bytes:
         raise ParseError("input_too_large", "File exceeds the upload byte limit")
     if fmt not in MIME_TYPES:
-        raise ParseError("unsupported_format", "Supported binary formats are PDF and DOCX")
+        raise ParseError("unsupported_format", "Supported binary formats are PDF, DOCX and EPUB")
     if os.name != "posix":
         raise ParseError(
             "parser_unavailable", "Binary parsing requires Linux/POSIX resource limits"
@@ -138,23 +161,30 @@ def parse_binary(
                     check=False,
                 )
             except subprocess.TimeoutExpired:
-                raise ParseError("parser_timeout", "Document parser exceeded its time limit") from None
+                raise ParseError(
+                    "parser_timeout", "Document parser exceeded its time limit"
+                ) from None
             except OSError:
-                raise ParseError("parser_unavailable", "Document parser could not be started") from None
+                raise ParseError(
+                    "parser_unavailable", "Document parser could not be started"
+                ) from None
             if result.returncode:
                 if result.returncode == -signal.SIGXCPU:
                     raise ParseError("parser_timeout", "Document parser exceeded its CPU limit")
-                raise ParseError("parser_resource_limit", "Document parser exceeded resource limits")
-            # Bound IPC too, including metadata and any error response.
+                raise ParseError(
+                    "parser_resource_limit", "Document parser exceeded resource limits"
+                )
+            # Bound IPC too, including metadata, duplicated block text, and any error response.
+            ipc_limit = settings.max_normalized_bytes * 4 + 262_144
             try:
                 with result_path.open("rb") as output:
-                    encoded = output.read(settings.max_normalized_bytes + 65_537)
+                    encoded = output.read(ipc_limit + 1)
                 payload = json.loads(encoded)
             except (OSError, ValueError):
                 raise ParseError(
                     "parser_failed", "Document parser did not return a valid result"
                 ) from None
-            if len(encoded) > settings.max_normalized_bytes + 65_536:
+            if len(encoded) > ipc_limit:
                 raise ParseError(
                     "normalized_too_large", "Parser result exceeds the output byte limit"
                 )

@@ -56,10 +56,10 @@ def create_source(
 ) -> tuple[Source, IngestionJob]:
     if input_bytes is not None and (
         payload.kind != SourceKind.FILE
-        or payload.format not in {"pdf", "docx"}
+        or payload.format not in {"pdf", "docx", "epub"}
         or payload.text is not None
     ):
-        raise ValueError("Binary input requires a PDF/DOCX file source without text")
+        raise ValueError("Binary input requires a PDF/DOCX/EPUB file source without text")
     identity = payload.model_dump(mode="json")
     if input_bytes is not None:
         identity["input_bytes_hash"] = hashlib.sha256(input_bytes).hexdigest()

@@ -66,9 +66,9 @@
     </form>
     <form id="file-form" class="add-form" hidden>
       <label for="file-name">Source name (optional)</label><input id="file-name" maxlength="500">
-      <label for="file">File</label><input id="file" type="file" accept=".pdf,.docx,.txt,.md,.markdown,.json,.yaml,.yml" required>
-      <p class="muted">Digital PDF, DOCX, UTF-8 TXT, Markdown, JSON or YAML. PDF/DOCX up to {{ max_file_bytes }} bytes; textual files up to {{ max_text_bytes }} bytes. Scanned PDFs need OCR before upload.</p>
-      <label for="file-format">Format</label><select id="file-format"><option value="auto">Detect automatically</option><option value="pdf">PDF</option><option value="docx">DOCX</option><option value="text">Plain text</option><option value="markdown">Markdown</option><option value="json">JSON</option><option value="yaml">YAML</option></select>
+      <label for="file">File</label><input id="file" type="file" accept=".pdf,.docx,.epub,.txt,.md,.markdown,.json,.yaml,.yml" required>
+      <p class="muted">Digital PDF, EPUB, DOCX, UTF-8 TXT, Markdown, JSON or YAML. PDF/EPUB/DOCX up to {{ max_file_bytes }} bytes; textual files up to {{ max_text_bytes }} bytes. Scanned PDFs need OCR before upload.</p>
+      <label for="file-format">Format</label><select id="file-format"><option value="auto">Detect automatically</option><option value="pdf">PDF</option><option value="epub">EPUB</option><option value="docx">DOCX</option><option value="text">Plain text</option><option value="markdown">Markdown</option><option value="json">JSON</option><option value="yaml">YAML</option></select>
       <button type="submit" class="primary">Upload file</button><progress id="upload-progress" max="100" value="0" hidden aria-label="Upload progress"></progress>
     </form>
     <form id="paste-form" class="add-form" hidden>

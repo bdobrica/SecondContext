@@ -38,8 +38,10 @@ class Stage(StrEnum):
 
 TERMINAL = {Stage.READY, Stage.FAILED}
 STAGE_CHECK = "status IN ('pending','fetching','parsing','chunking','indexing','ready','failed')"
-FORMAT_CHECK = "format IS NULL OR format IN ('html','pdf','docx','markdown','json','yaml','text')"
-SCHEMA_REVISION = "0004_derived_candidates"
+FORMAT_CHECK = (
+    "format IS NULL OR format IN ('html','pdf','docx','epub','markdown','json','yaml','text')"
+)
+SCHEMA_REVISION = "0005_epub_format"
 
 
 class Base(DeclarativeBase):
@@ -74,7 +76,7 @@ class Source(CanonicalRow, Base):
         CheckConstraint(FORMAT_CHECK, name="ck_sources_format"),
         CheckConstraint(
             "input_bytes IS NULL OR (kind = 'file' AND format IS NOT NULL "
-            "AND format IN ('pdf','docx') "
+            "AND format IN ('pdf','docx','epub') "
             "AND input_text IS NULL)",
             name="ck_sources_binary_input",
         ),

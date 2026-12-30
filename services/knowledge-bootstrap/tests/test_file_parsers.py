@@ -3,7 +3,7 @@ import subprocess
 import sys
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pytest
 from docx import Document
@@ -346,3 +346,99 @@ def test_docx_opc_remapped_non_xml_extension_preflight(settings):
         additions={"word/body.dat": hostile_grid},
     )
     assert_error(remapped_grid, "docx", settings, "docx_resource_limit")
+
+
+def build_epub(
+    *,
+    title: str = "Designing Data-Intensive Applications",
+    author: str = "Martin Kleppmann",
+    chapters: list[tuple[str, str]] | None = None,
+    extra_entries: dict[str, bytes] | None = None,
+) -> bytes:
+    if chapters is None:
+        chapters = [
+            (
+                "ch1.xhtml",
+                "<html><body><h1>Chapter 1: Reliable Systems</h1>"
+                "<p>Reliability means continuing to work correctly even when faults occur.</p>"
+                "<ul><li>Hardware faults</li><li>Software errors</li></ul>"
+                "<pre>replication_factor = 3</pre>"
+                "<table><tr><th>Mode</th><th>Latency</th></tr><tr><td>Sync</td><td>Higher</td></tr></table>"
+                "</body></html>",
+            ),
+            (
+                "ch2.xhtml",
+                "<html><body><h1>Chapter 2: Data Models</h1>"
+                "<p>Document and relational models represent tradeoffs in locality.</p>"
+                "</body></html>",
+            ),
+        ]
+    manifest_items = "\n".join(
+        f'<item id="ch{i}" href="Text/{name}" media-type="application/xhtml+xml"/>'
+        for i, (name, _) in enumerate(chapters, start=1)
+    )
+    spine_items = "\n".join(f'<itemref idref="ch{i}"/>' for i in range(1, len(chapters) + 1))
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f"<dc:title>{title}</dc:title>"
+        f"<dc:creator>{author}</dc:creator>"
+        "<dc:language>en</dc:language>"
+        "</metadata>"
+        f"<manifest>{manifest_items}</manifest>"
+        f"<spine>{spine_items}</spine>"
+        "</package>"
+    )
+    container = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        "<rootfiles>"
+        '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        "</rootfiles></container>"
+    )
+    buf = BytesIO()
+    with ZipFile(buf, "w") as zf:
+        zf.writestr("mimetype", b"application/epub+zip", compress_type=ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container.encode(), compress_type=ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", opf.encode(), compress_type=ZIP_DEFLATED)
+        for name, content in chapters:
+            zf.writestr(f"OEBPS/Text/{name}", content.encode(), compress_type=ZIP_DEFLATED)
+        for path, raw in (extra_entries or {}).items():
+            zf.writestr(path, raw, compress_type=ZIP_DEFLATED)
+    return buf.getvalue()
+
+
+def test_epub_parsing_metadata_structure_and_selection(settings):
+    epub_bytes = build_epub()
+    assert select_upload_format(epub_bytes, "ddia.epub", None, "auto") == "epub"
+    assert (
+        select_upload_format(epub_bytes, "book.dat", "application/octet-stream", "auto") == "epub"
+    )
+    with pytest.raises(ParseError) as caught:
+        select_upload_format(epub_bytes, "fake.docx", None, "auto")
+    assert caught.value.code == "file_type_mismatch"
+
+    parsed = parse_binary(epub_bytes, "epub", settings)
+    assert parsed.format == "epub"
+    assert parsed.title == "Designing Data-Intensive Applications"
+    assert parsed.extra_metadata["authors"] == ["Martin Kleppmann"]
+    assert parsed.extra_metadata["chapter_count"] == 2
+    assert "Reliability means continuing to work correctly" in parsed.text
+    assert "Document and relational models" in parsed.text
+    assert any(b.type == "code" and "replication_factor = 3" in b.text for b in parsed.blocks)
+    assert any(b.type == "table" and "Sync | Higher" in b.text for b in parsed.blocks)
+    assert any(
+        b.type == "paragraph" and b.heading_path == ["Chapter 1: Reliable Systems"]
+        for b in parsed.blocks
+    )
+
+
+def test_epub_rejects_empty_and_path_traversal(settings):
+    empty_epub = build_epub(
+        chapters=[("ch1.xhtml", "<html><body><script>x=1</script></body></html>")]
+    )
+    assert_error(empty_epub, "epub", settings, "epub_text_unavailable")
+
+    traversal_epub = build_epub(extra_entries={"../escape.txt": b"nope"})
+    assert_error(traversal_epub, "epub", settings, "invalid_epub")

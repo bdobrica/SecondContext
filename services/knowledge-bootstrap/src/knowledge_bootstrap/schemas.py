@@ -9,9 +9,9 @@ from knowledge_bootstrap.models import SourceKind, Stage
 from knowledge_bootstrap.parsers import ParseError
 from knowledge_bootstrap.web_urls import CrawlConfig, normalize_url
 
-Format = Literal["html", "pdf", "docx", "markdown", "json", "yaml", "text"]
+Format = Literal["html", "pdf", "docx", "epub", "markdown", "json", "yaml", "text"]
 TextFormat = Literal["auto", "markdown", "json", "yaml", "text"]
-UploadFormat = TextFormat | Literal["pdf", "docx"]
+UploadFormat = TextFormat | Literal["pdf", "docx", "epub"]
 RESERVED_SOURCE_METADATA_KEYS = frozenset({"index", "chunking", "chunks_current", "crawl"})
 MAX_SOURCE_METADATA_BYTES = 16_384
 
@@ -48,9 +48,7 @@ class SourceCreate(BaseModel):
         if "\x00" in encoded:
             raise ValueError("metadata_json must not contain NUL bytes")
         if len(encoded.encode("utf-8")) > MAX_SOURCE_METADATA_BYTES:
-            raise ValueError(
-                f"metadata_json must not exceed {MAX_SOURCE_METADATA_BYTES} bytes"
-            )
+            raise ValueError(f"metadata_json must not exceed {MAX_SOURCE_METADATA_BYTES} bytes")
         return value
 
     @model_validator(mode="after")
@@ -67,7 +65,7 @@ class SourceCreate(BaseModel):
             raise ValueError("file sources require an original filename in source_uri")
         if self.kind == SourceKind.URL and self.text is not None:
             raise ValueError("text is not supported for URL sources")
-        if self.text is not None and self.format in {"html", "pdf", "docx"}:
+        if self.text is not None and self.format in {"html", "pdf", "docx", "epub"}:
             raise ValueError("textual input supports text, markdown, json and yaml only")
         if self.text is not None and (not self.text.strip() or "\x00" in self.text):
             raise ValueError("text must be nonblank and contain no NUL bytes")
@@ -151,7 +149,7 @@ class SearchFilters(BaseModel):
 
     source_ids: list[UUID] = Field(default_factory=list, max_length=100)
     document_ids: list[UUID] = Field(default_factory=list, max_length=100)
-    formats: list[Format] = Field(default_factory=list, max_length=7)
+    formats: list[Format] = Field(default_factory=list, max_length=8)
     # Reserved rather than silently ignoring filters the caller expects to apply.
     tags: list[str] = Field(default_factory=list, max_length=0)
 
