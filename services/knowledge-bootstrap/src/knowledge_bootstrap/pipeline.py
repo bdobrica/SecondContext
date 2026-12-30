@@ -62,7 +62,9 @@ class _IndexClaim:
     rows: list[_ChunkSnapshot]
 
 
-def _merged_index_metadata(existing_metadata: dict | None, collection: str, job_id: UUID, settings) -> dict:
+def _merged_index_metadata(
+    existing_metadata: dict | None, collection: str, job_id: UUID, settings
+) -> dict:
     prev_index = (existing_metadata or {}).get("index")
     collections: list[str] = []
     if isinstance(prev_index, dict):

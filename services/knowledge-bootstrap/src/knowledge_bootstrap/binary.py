@@ -150,7 +150,8 @@ def parse_binary(
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,  # Third-party messages may include submitted content.
+                    # Third-party messages may include submitted content.
+                    stderr=subprocess.DEVNULL,
                     env={
                         "PATH": os.defpath,
                         "LANG": "C.UTF-8",

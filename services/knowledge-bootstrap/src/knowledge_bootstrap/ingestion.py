@@ -84,7 +84,9 @@ def _claim_next_ingest(sessions: sessionmaker, settings: Settings) -> _IngestCla
             )
             if excluded:
                 query = query.where(Source.id.not_in(excluded))
-            source = session.scalar(query.order_by(IngestionJob.created_at, IngestionJob.id).limit(1))
+            source = session.scalar(
+                query.order_by(IngestionJob.created_at, IngestionJob.id).limit(1)
+            )
             if source is None:
                 return None
             job = session.scalar(
@@ -151,7 +153,9 @@ def process_next(sessions: sessionmaker, settings: Settings) -> bool:
             _INFLIGHT_INGEST.discard(claim.source_id)
 
 
-def _process_document_claim(sessions: sessionmaker, claim: _IngestClaim, settings: Settings) -> bool:
+def _process_document_claim(
+    sessions: sessionmaker, claim: _IngestClaim, settings: Settings
+) -> bool:
     selected_format = claim.format
     if claim.input_bytes is None:
         selected_format = selected_format or detect_format(claim.input_text)
@@ -217,7 +221,11 @@ def _process_document_claim(sessions: sessionmaker, claim: _IngestClaim, setting
         document = session.scalar(
             select(Document).where(Document.source_id == source.id, Document.uri == uri)
         )
-        if reused and document is not None and document.metadata_json.get("input_fingerprint") == fingerprint:
+        if (
+            reused
+            and document is not None
+            and document.metadata_json.get("input_fingerprint") == fingerprint
+        ):
             source.content_hash = input_hash
             apply_transition(
                 source,
@@ -265,9 +273,7 @@ def _process_document_claim(sessions: sessionmaker, claim: _IngestClaim, setting
         if document is None:
             document = Document(owner_id=source.owner_id, source_id=source.id, uri=uri)
             session.add(document)
-        document.title = (
-            source.name if source.name != "Untitled" else parsed.title or source.name
-        )
+        document.title = source.name if source.name != "Untitled" else parsed.title or source.name
         document.format = parsed.format
         document.mime_type = MIME_TYPES[parsed.format]
         document.raw_content_or_ref = uri  # Original text/bytes remain on the source.
@@ -328,7 +334,12 @@ def _process_website_claim(sessions: sessionmaker, claim: _IngestClaim, settings
 
 
 def _commit_website_result(
-    session, source: Source, job: IngestionJob, settings: Settings, result, crawl_error: ParseError | None
+    session,
+    source: Source,
+    job: IngestionJob,
+    settings: Settings,
+    result,
+    crawl_error: ParseError | None,
 ) -> None:
     apply_transition(source, job, JobTransition(status=Stage.FETCHING))
     try:

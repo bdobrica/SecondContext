@@ -421,9 +421,7 @@ def test_partial_model_failure_preserves_entire_previous_snapshot(
 
 
 @pytest.mark.integration
-def test_delete_source_scrubs_verbatim_text_and_supports_purge_candidates(
-    extraction_app, sessions
-):
+def test_delete_source_scrubs_verbatim_text_and_supports_purge_candidates(extraction_app, sessions):
     client, _, _, _ = extraction_app
     first = ready(extraction_app, sessions, "Production requires two approvers.")
     extract(client, first)

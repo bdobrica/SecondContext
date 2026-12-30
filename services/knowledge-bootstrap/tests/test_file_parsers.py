@@ -319,13 +319,14 @@ def test_docx_opc_remapped_non_xml_extension_preflight(settings):
         b'<?xml version="1.0" encoding="utf-8"?>'
         b'<!DOCTYPE foo [<!ENTITY secret SYSTEM "file:///etc/passwd">]><foo>&secret;</foo>'
     )
+    docx_main_ct = (
+        b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    )
+    remapped_override = (
+        b'<Override PartName="/word/body.dat" ContentType="' + docx_main_ct + b'"/></Types>'
+    )
     remapped_dtd = repack_docx(
-        changes={
-            "[Content_Types].xml": lambda raw: raw.replace(
-                b"</Types>",
-                b'<Override PartName="/word/body.dat" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
-            )
-        },
+        changes={"[Content_Types].xml": lambda raw: raw.replace(b"</Types>", remapped_override)},
         additions={"word/body.dat": hostile_dtd},
     )
     assert_error(remapped_dtd, "docx", settings, "invalid_docx")
@@ -333,16 +334,13 @@ def test_docx_opc_remapped_non_xml_extension_preflight(settings):
     hostile_grid = (
         b'<?xml version="1.0" encoding="utf-8"?>'
         b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        b'<w:body><w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="999999999"/></w:tcPr></w:tc></w:tr></w:tbl></w:body>'
+        b"<w:body><w:tbl><w:tr><w:tc><w:tcPr>"
+        b'<w:gridSpan w:val="999999999"/>'
+        b"</w:tcPr></w:tc></w:tr></w:tbl></w:body>"
         b"</w:document>"
     )
     remapped_grid = repack_docx(
-        changes={
-            "[Content_Types].xml": lambda raw: raw.replace(
-                b"</Types>",
-                b'<Override PartName="/word/body.dat" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
-            )
-        },
+        changes={"[Content_Types].xml": lambda raw: raw.replace(b"</Types>", remapped_override)},
         additions={"word/body.dat": hostile_grid},
     )
     assert_error(remapped_grid, "docx", settings, "docx_resource_limit")

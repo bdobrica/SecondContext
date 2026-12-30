@@ -154,7 +154,12 @@ def test_env_configuration_and_secret_redaction(monkeypatch):
         {"kind": "text", "name": " "},
         {"kind": "text", "name": "x", "text": "\u0000bad"},
         {"kind": "text", "name": "x", "owner_id": "other"},
-        {"kind": "text", "name": "x", "text": "ok", "metadata_json": {"index": {"collection": "x"}}},
+        {
+            "kind": "text",
+            "name": "x",
+            "text": "ok",
+            "metadata_json": {"index": {"collection": "x"}},
+        },
         {"kind": "text", "name": "x", "text": "ok", "metadata_json": {"blob": "a" * 20_000}},
     ],
 )
