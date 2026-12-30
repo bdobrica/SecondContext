@@ -78,6 +78,7 @@ resumes paused jobs. Failed attempts require an explicit retry.
 | Markdown | Heading ancestry, paragraphs, lists, quotes and code; no execution |
 | JSON / YAML | Deterministic sorted readable JSON, typed scalars/arrays and escaped JSON Pointer paths; duplicate keys and unsafe structures rejected |
 | PDF | Digital text with one-based physical page ranges and low-text-page metadata; encrypted/scanned-only PDFs fail explicitly |
+| EPUB | Spine-ordered XHTML/HTML chapters, heading ancestry, paragraphs, lists, code, tables, and book title/author metadata |
 | DOCX | Body order, heading ancestry, paragraphs, lists, hyperlink text and readable tables; no reliable rendered pagination |
 | Website | Static HTML/XHTML main-content heuristic, headings/paragraphs/lists/code/tables, observed final URL and canonical hint metadata |
 
@@ -179,7 +180,23 @@ and pagination are available at `/docs` and in the
 [API reference](../services/knowledge-bootstrap/README.md#ownership-and-api).
 
 Open `/knowledge` for source management, job progress, chunk inspection and test
-retrieval. The Jinja2 shell has no owner data; all data/actions authenticate through
+retrieval. For terminal/scripted ingestion of whole books (PDF, EPUB, DOCX, Markdown)
+or directories into shared or private corpora, use the `knowledge-bootstrap` CLI:
+
+```bash
+export KNOWLEDGE_URL=http://localhost:8090
+export KNOWLEDGE_SHARED_TOKEN=<shared-owner-token>
+uv --directory services/knowledge-bootstrap run knowledge-bootstrap ingest ./books/ddia.epub --wait
+uv --directory services/knowledge-bootstrap run knowledge-bootstrap ingest-dir ./books --wait
+uv --directory services/knowledge-bootstrap run knowledge-bootstrap list
+uv --directory services/knowledge-bootstrap run knowledge-bootstrap search "leader-based replication"
+```
+
+For whole technical books (large PDFs/EPUBs), raise the book-scale environment limits
+documented in `services/knowledge-bootstrap/.env.example` (up to 100 MiB uploads, 5,000 PDF
+pages, 64 MiB normalized text, and 50,000 chunks per source).
+
+The Jinja2 shell has no owner data; all data/actions authenticate through
 the API. Tokens live only in the tab's JavaScript memory and clear on reload or
 disconnect. Assets are bundled, imported data is escaped, and CSP/no-store/
 no-referrer headers apply. Source deletion requires UI confirmation. The UI also
