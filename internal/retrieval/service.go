@@ -230,7 +230,12 @@ func (s *Service) Search(ctx context.Context, params SearchParams) ([]Result, er
 		})
 	}
 
-	ranked := scoring.RankMemories(candidates, now, s.cfg.Scoring, limit)
+	var ranked []scoring.RankedMemory
+	if params.IncludeHistorical {
+		ranked = scoring.RankMemoriesAll(candidates, now, s.cfg.Scoring, limit)
+	} else {
+		ranked = scoring.RankMemories(candidates, now, s.cfg.Scoring, limit)
+	}
 	results := make([]Result, 0, len(ranked))
 	for _, rankedItem := range ranked {
 		results = append(results, Result{

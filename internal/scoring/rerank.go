@@ -45,6 +45,16 @@ type RankedMemory struct {
 }
 
 func RankMemories(candidates []Candidate, now time.Time, cfg config.ScoringConfig, limit int) []RankedMemory {
+	return rankMemories(candidates, now, cfg, limit, false)
+}
+
+// RankMemoriesAll ranks candidates without redundancy deduplication so internal
+// belief-update comparisons can see repeated/agreed observations and supersede all copies.
+func RankMemoriesAll(candidates []Candidate, now time.Time, cfg config.ScoringConfig, limit int) []RankedMemory {
+	return rankMemories(candidates, now, cfg, limit, true)
+}
+
+func rankMemories(candidates []Candidate, now time.Time, cfg config.ScoringConfig, limit int, skipRedundancy bool) []RankedMemory {
 	if len(candidates) == 0 {
 		return []RankedMemory{}
 	}
@@ -102,7 +112,7 @@ func RankMemories(candidates []Candidate, now time.Time, cfg config.ScoringConfi
 				maxSimilarity = similarity
 			}
 		}
-		if maxSimilarity >= threshold {
+		if !skipRedundancy && maxSimilarity >= threshold {
 			continue
 		}
 		item.Breakdown.MaxSimilarityToHigherRanked = maxSimilarity
