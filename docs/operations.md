@@ -286,12 +286,11 @@ Browser smoke checks and the real-embedding corpus evaluation are described in
 the [service reference](../services/knowledge-bootstrap/README.md#verify) and
 [evaluation guide](evaluation.md#knowledge-base-evaluation).
 
-Images are independently versioned as `quay.io/bdobrica/secondcontext-gateway`
-and `quay.io/bdobrica/secondcontext-knowledge` (the latter includes API/worker/UI).
-Manual committed version increases in their `.bumpversion.cfg` files trigger
-publication on a push to `main`; ordinary source changes and initial config
-creation do not. The workflow publishes version tags and `latest` for amd64/arm64
-after the configured `QUAY_AUTH` credential is available. Pin versions/digests
+Images are published together as `quay.io/bdobrica/secondcontext-gateway`
+and `quay.io/bdobrica/secondcontext-knowledge` (the latter includes API/worker/CLI/UI)
+when a `v*` Git tag (such as `v0.4.0`) is pushed. The workflow verifies both
+services first, then publishes `X.Y.Z`, `vX.Y.Z`, and `latest` (for stable tags)
+for amd64/arm64 using `QUAY_USERNAME` and `QUAY_PASSWORD`. Pin versions/digests
 for deployments; publishing does not migrate or restart services. See
 [the release workflow](../README.md#publishing-docker-images).
 

@@ -2,14 +2,11 @@ name: Publish versioned Docker images
 
 on:
   push:
-    branches: [main]
+    tags:
+      - 'v*'
   pull_request:
     paths:
-      - '.bumpversion.cfg'
-      - 'services/knowledge-bootstrap/.bumpversion.cfg'
       - '.github/workflows/docker-publish.yml'
-      - 'scripts/docker_release_matrix.py'
-      - 'scripts/test_docker_release_matrix.py'
 
 permissions:
   contents: read
@@ -19,36 +16,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  versions:
+  release-meta:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.releases.outputs.matrix }}
-      has_releases: ${{ steps.releases.outputs.has_releases }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - name: Test release selection
-        run: python3 -m unittest discover -s scripts -p 'test_docker_release_matrix.py'
-      - name: Fetch push baseline if needed
+      - name: Validate release tag
         if: github.event_name == 'push'
+        id: meta
         env:
-          BEFORE: ${{ github.event.before }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "$BEFORE" != "0000000000000000000000000000000000000000" ]] && ! git cat-file -e "$BEFORE^{commit}"; then
-            git fetch --no-tags origin "$BEFORE"
-          fi
-      - name: Select images whose versions increased
-        if: github.event_name == 'push'
-        id: releases
-        env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: python3 scripts/docker_release_matrix.py --before "$BEFORE" --after "$AFTER"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"].strip()
+          match = re.fullmatch(
+              r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?)",
+              tag,
+          )
+          if not match or len(tag) > 128:
+              raise SystemExit(
+                  f"Invalid release tag {tag!r}: expected vMAJOR.MINOR.PATCH (e.g. v0.4.0 or v0.5.0-rc.1)."
+              )
+          version = match.group(1)
+          is_prerelease = "-" in version
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as handle:
+              handle.write(f"tag={tag}\n")
+              handle.write(f"version={version}\n")
+              handle.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+          PY
+      - name: Validate workflow on pull request
+        if: github.event_name == 'pull_request'
+        run: echo "Workflow trigger and tag-validation syntax check passed."
 
   verify-gateway:
-    needs: versions
-    if: github.event_name == 'push' && needs.versions.outputs.has_releases == 'true' && contains(needs.versions.outputs.matrix, 'secondcontext-gateway')
+    needs: release-meta
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -95,8 +103,8 @@ jobs:
         run: make verify && make test-docker
 
   verify-knowledge:
-    needs: versions
-    if: github.event_name == 'push' && needs.versions.outputs.has_releases == 'true' && contains(needs.versions.outputs.matrix, 'secondcontext-knowledge')
+    needs: release-meta
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -136,56 +144,54 @@ jobs:
       - run: make check test-integration
 
   publish:
-    needs: [versions, verify-gateway, verify-knowledge]
-    if: >-
-      always() &&
-      github.event_name == 'push' &&
-      needs.versions.result == 'success' &&
-      needs.versions.outputs.has_releases == 'true' &&
-      (needs.verify-gateway.result == 'success' || needs.verify-gateway.result == 'skipped') &&
-      (needs.verify-knowledge.result == 'success' || needs.verify-knowledge.result == 'skipped')
+    needs: [release-meta, verify-gateway, verify-knowledge]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+      matrix:
+        include:
+          - image: secondcontext-gateway
+            context: .
+            dockerfile: Dockerfile
+          - image: secondcontext-knowledge
+            context: services/knowledge-bootstrap
+            dockerfile: services/knowledge-bootstrap/Dockerfile
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Configure Quay authentication
-        env:
-          QUAY_AUTH: ${{ secrets.QUAY_AUTH }}
-        run: |
-          python3 - <<'PY'
-          import base64
-          import binascii
-          import json
-          import os
-          from pathlib import Path
-
-          auth = os.environ.get("QUAY_AUTH", "").strip()
-          try:
-              username, separator, password = base64.b64decode(auth, validate=True).decode().partition(":")
-              if not username or not separator or not password:
-                  raise ValueError
-          except (ValueError, binascii.Error, UnicodeError):
-              raise SystemExit("Set QUAY_AUTH to base64(username:password-or-robot-token).") from None
-          directory = Path(os.environ["RUNNER_TEMP"]) / "quay-docker-auth"
-          directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-          config = directory / "config.json"
-          config.touch(mode=0o600)
-          config.write_text(json.dumps({"auths": {"quay.io": {"auth": auth}}}))
-          with Path(os.environ["GITHUB_ENV"]).open("a") as handle:
-              handle.write(f"DOCKER_CONFIG={directory}\n")
-          PY
+      - name: Log in to Quay.io
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+      - name: Compute image tags
+        id: tags
+        env:
+          IMAGE: quay.io/bdobrica/${{ matrix.image }}
+          TAG: ${{ needs.release-meta.outputs.tag }}
+          VERSION: ${{ needs.release-meta.outputs.version }}
+          IS_PRERELEASE: ${{ needs.release-meta.outputs.is_prerelease }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${VERSION}"
+            echo "${IMAGE}:${TAG}"
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: Build and push
         id: build
         uses: docker/build-push-action@v7
@@ -194,27 +200,23 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            quay.io/bdobrica/${{ matrix.image }}:${{ matrix.version }}
-            quay.io/bdobrica/${{ matrix.image }}:latest
+          tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ matrix.version }}
+            org.opencontainers.image.version=${{ needs.release-meta.outputs.version }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
       - name: Record published image
         env:
           IMAGE: quay.io/bdobrica/${{ matrix.image }}
-          VERSION: ${{ matrix.version }}
+          TAG: ${{ needs.release-meta.outputs.tag }}
+          VERSION: ${{ needs.release-meta.outputs.version }}
+          IS_PRERELEASE: ${{ needs.release-meta.outputs.is_prerelease }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          echo "Published $IMAGE:$VERSION and $IMAGE:latest ($DIGEST) for linux/amd64 and linux/arm64." >> "$GITHUB_STEP_SUMMARY"
-      - name: Remove registry credentials
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          (Path(os.environ["RUNNER_TEMP"]) / "quay-docker-auth" / "config.json").unlink(missing_ok=True)
-          PY
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            echo "Published $IMAGE:$VERSION and $IMAGE:$TAG ($DIGEST) for linux/amd64 and linux/arm64." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published $IMAGE:$VERSION, $IMAGE:$TAG, and $IMAGE:latest ($DIGEST) for linux/amd64 and linux/arm64." >> "$GITHUB_STEP_SUMMARY"
+          fi

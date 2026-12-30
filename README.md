@@ -526,61 +526,34 @@ The `/metrics` endpoint exposes request counts, request latency histograms, in-f
 
 ## Publishing Docker images
 
-The [Docker release workflow](.github/workflows/docker-publish.yml) publishes two independent
-images to Quay when a push to `main` increases a committed `current_version`:
+The [Docker release workflow](.github/workflows/docker-publish.yml) publishes both images
+to Quay when a `v*` Git tag (matching `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-prerelease`)
+is pushed:
 
-| Image | Version file | Contents |
-| --- | --- | --- |
-| `quay.io/bdobrica/secondcontext-gateway` | [`.bumpversion.cfg`](.bumpversion.cfg) | Go API gateway, `/app/migrate` and SQL migrations |
-| `quay.io/bdobrica/secondcontext-knowledge` | [service `.bumpversion.cfg`](services/knowledge-bootstrap/.bumpversion.cfg) | Optional knowledge API, worker, migrations and Jinja2 UI |
+| Image | Contents |
+| --- | --- |
+| `quay.io/bdobrica/secondcontext-gateway` | Go API gateway, `/app/migrate`, SQL migrations and default `config/` examples |
+| `quay.io/bdobrica/secondcontext-knowledge` | Optional knowledge API, worker, migrations, CLI and Jinja2 UI |
 
-Each release publishes `MAJOR.MINOR.PATCH` and `latest` tags for `linux/amd64` and
-`linux/arm64`. The UI uses the same knowledge image; it needs no separate frontend build.
-The Python package version in `pyproject.toml`/`uv.lock` is independent of the image version.
+Each stable tag `vX.Y.Z` publishes `X.Y.Z`, `vX.Y.Z`, and `latest` for `linux/amd64` and
+`linux/arm64` after both gateway (`make verify && make test-docker`) and knowledge
+(`make check test-integration`) verification jobs succeed. Pre-release tags (for example
+`v0.5.0-rc.1`) publish `0.5.0-rc.1` and `v0.5.0-rc.1` without moving `latest`.
 
 Create both repositories under `bdobrica` on Quay and give your account or robot account
-write access. In GitHub **Settings → Secrets and variables → Actions**, add `QUAY_AUTH`,
-containing the base64 encoding of `USERNAME:PASSWORD_OR_ROBOT_TOKEN`. This is the same
-`auth` value used by your existing Docker registry configuration. A Quay robot's username
-includes the namespace, for example `bdobrica+github`. The image namespace stays `bdobrica`
-regardless of the login username. The workflow never prints the credential.
+write access. In GitHub **Settings → Secrets and variables → Actions**, configure:
 
-Use [bump2version](https://github.com/c4urself/bump2version#configuration-file) locally, from
-a clean repository root, to choose each release manually:
+- `QUAY_USERNAME` — Quay account or robot username (for example `bdobrica+github`)
+- `QUAY_PASSWORD` — Quay password or robot token
+
+To cut a release from a verified commit on `main`:
 
 ```bash
-# Install once, if needed; this adds no application dependency.
-uv tool install bump2version==1.0.1
-
-# Gateway only:
-bump2version --config-file .bumpversion.cfg patch
-git add .bumpversion.cfg
-git commit -m "chore(release): bump gateway image to 0.1.2"
-git push origin main
-
-# Knowledge service/UI only (a separate release):
-bump2version --config-file services/knowledge-bootstrap/.bumpversion.cfg patch
-git add services/knowledge-bootstrap/.bumpversion.cfg
-git commit -m "chore(release): bump knowledge image to 0.1.1"
-git push origin main
+git tag -a v0.4.0 -m "Release v0.4.0"
+git push origin v0.4.0
 ```
 
-Use `minor` or `major` instead of `patch` when appropriate. Both configs disable automatic
-commits and Git tags so you can write your own development-log commit message. To release
-both images together, bump both files and include both in one commit/push.
-
-The initial `0.1.0` files establish a baseline and **do not publish images**. Commit that
-baseline to `main`, then bump to `0.1.1` for the first publication. Ordinary source changes,
-config comments, config additions/deletions and pull requests never publish images.
-Detection compares the versions before and after the entire push, so it also handles
-multiple commits and builds only the final version of each image. Versions must increase;
-downgrades and malformed versions fail the workflow. A bump reverted within the same push
-produces no release.
-
-Pull requests run the release-selection tests without accessing Quay credentials. Existing
-application verification workflows still run independently. A failed publication can be
-retried from GitHub Actions. `latest` follows the last completed publication, including
-reruns of old releases, so use version tags or digests for deployments. Publishing does not
+Ordinary branch pushes and pull requests never publish images. Publishing does not
 restart any service or run database migrations. The knowledge service remains optional, and its image requires
 the same explicit migration and runtime configuration described in the
 [knowledge service guide](services/knowledge-bootstrap/README.md).
