@@ -1,0 +1,99 @@
+[
+  {
+    "input": "I read 'Lunes de Fiel' by Pascal Bruckner.",
+    "observations": [
+      {
+        "definition": "book_read",
+        "data": {
+          "title": "Lunes de Fiel",
+          "author": "Pascal Bruckner"
+        },
+        "summary": "The user read 'Lunes de Fiel' by Pascal Bruckner.",
+        "type": "personal_fact",
+        "quote": "I read 'Lunes de Fiel' by Pascal Bruckner.",
+        "evidence": "explicit_report",
+        "time_scope": "",
+        "people": ["Pascal Bruckner"],
+        "topics": ["books", "Lunes de Fiel"]
+      }
+    ]
+  },
+  {
+    "input": "My birthday is on April 6th.",
+    "observations": [
+      {
+        "definition": "birthday",
+        "data": {
+          "date": "April 6th"
+        },
+        "summary": "The user's birthday is on April 6th.",
+        "type": "personal_fact",
+        "quote": "My birthday is on April 6th.",
+        "evidence": "explicit_report",
+        "time_scope": "",
+        "people": [],
+        "topics": ["birthday"]
+      }
+    ]
+  },
+  {
+    "input": "My first car was an Opel Astra H from 2007.",
+    "observations": [
+      {
+        "definition": "first_car",
+        "data": {
+          "make": "Opel",
+          "model": "Astra H",
+          "year": 2007
+        },
+        "summary": "The user's first car was a 2007 Opel Astra H.",
+        "type": "personal_fact",
+        "quote": "My first car was an Opel Astra H from 2007.",
+        "evidence": "explicit_report",
+        "time_scope": "past",
+        "people": [],
+        "topics": ["cars", "Opel Astra H"]
+      }
+    ]
+  },
+  {
+    "input": "I work at Bolt.",
+    "observations": [
+      {
+        "definition": "employer",
+        "data": {
+          "company": "Bolt"
+        },
+        "summary": "The user works at Bolt.",
+        "type": "personal_fact",
+        "quote": "I work at Bolt.",
+        "evidence": "explicit_report",
+        "time_scope": "current",
+        "people": [],
+        "topics": ["work", "Bolt"]
+      }
+    ]
+  },
+  {
+    "input": "My favourite color is blue.",
+    "observations": [
+      {
+        "definition": "favourite_color",
+        "data": {
+          "color": "blue"
+        },
+        "summary": "The user's favourite color is blue.",
+        "type": "person_preference",
+        "quote": "My favourite color is blue.",
+        "evidence": "explicit_report",
+        "time_scope": "",
+        "people": [],
+        "topics": ["preferences", "color"]
+      }
+    ]
+  },
+  {
+    "input": "Hey, how are you doing today?",
+    "observations": []
+  }
+]

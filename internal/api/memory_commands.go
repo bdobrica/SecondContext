@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/llm"
 	memsvc "github.com/bdobrica/SecondContext/internal/memory"
 	"github.com/bdobrica/SecondContext/internal/prompts"
@@ -140,6 +141,9 @@ func (s *Server) executeMemoryCommand(ctx context.Context, request createRespons
 	}
 	switch cmd.Action {
 	case "pause", "resume":
+		if cmd.Action == "resume" && s.cfg.Learning.EffectiveMode() == config.LearningModeDisabled {
+			return "Conversational learning is disabled by gateway configuration for this deployment.", nil
+		}
 		err = s.setLearning(ctx, user.ID, cmd.Action == "resume")
 		if err != nil {
 			return "", err
@@ -171,6 +175,9 @@ func (s *Server) executeMemoryCommand(ctx context.Context, request createRespons
 			var meta map[string]any
 			_ = json.Unmarshal(m.Metadata, &meta)
 			fmt.Fprintf(&out, "\n%s — %s\nObserved: %s; source: %v; evidence: %v; time scope: %v", m.ID, truncateText(m.Summary, 360), firstNonEmpty(stringFromMap(meta, "observed_at"), m.CreatedAt.UTC().Format(time.RFC3339)), meta["source_reference"], meta["evidence"], meta["time_scope"])
+			if def := stringFromMap(meta, "definition"); def != "" {
+				fmt.Fprintf(&out, "; definition: %s", def)
+			}
 			if m.Source == "meeting_note" {
 				fmt.Fprintf(&out, "; note: %v; meeting date: %v; speaker: %v", meta["title"], meta["meeting_date"], meta["speaker"])
 			}

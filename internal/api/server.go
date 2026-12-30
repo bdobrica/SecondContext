@@ -22,6 +22,7 @@ type Server struct {
 	logger           *slog.Logger
 	dbPool           *pgxpool.Pool
 	llm              llm.Client
+	learningLLM      llm.Client
 	knowledge        knowledge.KnowledgeProvider
 	auth             *requestAuthenticator
 	obs              *observability
@@ -39,10 +40,19 @@ type healthResponse struct {
 }
 
 func NewServer(cfg config.Config, logger *slog.Logger, dbPool *pgxpool.Pool) *Server {
-	return NewServerWithClient(cfg, logger, dbPool, llm.NewOpenAIClient(cfg.OpenAI))
+	primary := llm.NewOpenAIClient(cfg.OpenAI)
+	var learning llm.Client
+	if cfg.Learning.UsesSeparateClient(cfg.OpenAI) {
+		learning = llm.NewOpenAIClient(cfg.Learning.OpenAIConfig(cfg.OpenAI))
+	}
+	return NewServerWithClients(cfg, logger, dbPool, primary, learning)
 }
 
 func NewServerWithClient(cfg config.Config, logger *slog.Logger, dbPool *pgxpool.Pool, client llm.Client) *Server {
+	return NewServerWithClients(cfg, logger, dbPool, client, nil)
+}
+
+func NewServerWithClients(cfg config.Config, logger *slog.Logger, dbPool *pgxpool.Pool, client, learningClient llm.Client) *Server {
 	obs := newObservability(cfg.App.Name, cfg.App.Env)
 	var provider knowledge.KnowledgeProvider
 	if cfg.Knowledge.Enabled {
@@ -58,19 +68,36 @@ func NewServerWithClient(cfg config.Config, logger *slog.Logger, dbPool *pgxpool
 	if maxLockConns < 4 {
 		maxLockConns = 4
 	}
+	observedPrimary := newObservedLLMClient(client, logger, obs)
+	observedLearning := observedPrimary
+	if learningClient != nil {
+		observedLearning = newObservedLLMClient(learningClient, logger, obs)
+	}
 	return &Server{
 		cfg:              cfg,
 		decisions:        decisions.New(cfg.Decisions),
 		knowledge:        provider,
 		logger:           logger,
 		dbPool:           dbPool,
-		llm:              newObservedLLMClient(client, logger, obs),
+		llm:              observedPrimary,
+		learningLLM:      observedLearning,
 		auth:             newRequestAuthenticator(cfg.Auth),
 		obs:              obs,
 		rate:             newRequestRateLimiter(cfg.HTTP.RateLimitRPM, time.Minute),
 		client:           newClientIPResolver(cfg.HTTP.TrustedProxies),
 		subjectLockSlots: make(chan struct{}, maxLockConns),
 	}
+}
+
+func (s *Server) learningClient() llm.Client {
+	if s.learningLLM != nil {
+		return s.learningLLM
+	}
+	return s.llm
+}
+
+func (s *Server) learningModel() string {
+	return s.cfg.Learning.EffectiveModel(s.cfg.OpenAI.ChatModel)
 }
 
 func (s *Server) requestTimeout(r *http.Request) time.Duration {

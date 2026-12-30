@@ -15,8 +15,14 @@ deterministic checks establish wiring, not better real advice.
 Apply migrations through **000009** with `make migrate-up`, then start the gateway normally.
 The API process starts a background queue consumer. Ordinary chat learning requires
 no extra service; CL5 note imports reuse the optional knowledge service’s parsers.
-Learning is **off by default** and is enabled separately for each authenticated
-subject. Deploying this code or applying the migration does not enable learning.
+
+Gateway-level learning configuration:
+
+- `LEARNING_MODE=opt_in` (default): learning is off per account until enabled via `/memory/inspector` or `PUT /memory/learning`.
+- `LEARNING_MODE=enabled`: learning is enabled by default for all accounts on this gateway deployment; individual users can still pause (`PUT /memory/learning` with `{"enabled":false}`) or use `temporary_chat:true`.
+- `LEARNING_MODE=disabled`: learning is disabled across the entire gateway deployment (`PUT /memory/learning` with `{"enabled":true}` returns HTTP `409 learning_disabled_by_gateway`).
+- `LEARNING_MODEL` (plus optional `LEARNING_BASE_URL`, `LEARNING_API_KEY`, `LEARNING_REQUEST_TIMEOUT`): routes extraction, relation comparison, and retrieval interpretation/selection to a dedicated cheap/fast model (e.g., `gpt-6-luna`), falling back to `OPENAI_*` when unset.
+- `LEARNING_EXAMPLES_FILE` or `LEARNING_EXAMPLES_JSON`: supplies custom few-shot extraction examples (see `config/learning-examples.example.json`) demonstrating structured `definition` + `data` extraction for personal facts alongside negative small-talk examples.
 
 Open `/memory/inspector` on the gateway origin. Enter a personal API credential,
 or a service credential and its permitted `X-SecondContext-Subject`. Enable

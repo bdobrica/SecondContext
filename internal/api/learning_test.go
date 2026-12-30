@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/llm"
 	"github.com/bdobrica/SecondContext/internal/models"
 )
@@ -130,6 +131,52 @@ func TestLearningInspectorIsPublicButMemoryRequiresAuthentication(t *testing.T) 
 		if w.Code != 401 {
 			t.Fatalf("private API exposed: %s: %d", path, w.Code)
 		}
+	}
+}
+
+func TestMemoryQdrantPayloadIncludesDefinitionAndData(t *testing.T) {
+	payload := memoryQdrantPayload(models.MemoryItem{
+		ID:         "mem-2",
+		UserID:     "user-1",
+		Summary:    "The user works at Bolt.",
+		MemoryType: "personal_fact",
+		Metadata:   json.RawMessage(`{"definition":"employer","data":{"company":"Bolt"}}`),
+	})
+	if payload["definition"] != "employer" {
+		t.Fatalf("expected definition=employer, got %#v", payload["definition"])
+	}
+	data, ok := payload["data"].(map[string]any)
+	if !ok || data["company"] != "Bolt" {
+		t.Fatalf("expected data.company=Bolt, got %#v", payload["data"])
+	}
+}
+
+func TestDedicatedLearningClientAndModelRouting(t *testing.T) {
+	cfg := testChatConfig()
+	cfg.OpenAI.ChatModel = "gpt-5"
+	cfg.Learning = config.LearningConfig{
+		Mode:  config.LearningModeEnabled,
+		Model: "gpt-6-luna",
+	}
+	primary := &fakeLLMClient{}
+	cheap := &fakeLLMClient{}
+	server := NewServerWithClients(cfg, testChatLogger(), nil, primary, cheap)
+	if server.learningModel() != "gpt-6-luna" {
+		t.Fatalf("expected learningModel=gpt-6-luna, got %q", server.learningModel())
+	}
+	if server.learningClient() == server.llm {
+		t.Fatalf("expected dedicated learning client to differ from primary llm client")
+	}
+
+	// Zero-value LearningConfig falls back to primary client and ChatModel.
+	fallbackCfg := testChatConfig()
+	fallbackCfg.OpenAI.ChatModel = "gpt-4.1-mini"
+	fallbackServer := NewServerWithClient(fallbackCfg, testChatLogger(), nil, primary)
+	if fallbackServer.learningModel() != "gpt-4.1-mini" {
+		t.Fatalf("expected fallback model gpt-4.1-mini, got %q", fallbackServer.learningModel())
+	}
+	if fallbackServer.learningClient() != fallbackServer.llm {
+		t.Fatalf("expected fallback learning client to share primary llm client")
 	}
 }
 

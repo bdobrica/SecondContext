@@ -79,7 +79,7 @@ func (s *Server) planObservationRelations(ctx context.Context, c learningCapture
 				break
 			}
 		}
-		plans[i].Relations, err = memsvc.RelateObservation(ctx, s.llm, s.cfg.OpenAI.ChatModel, o, comparisonTime, plans[i].Candidates)
+		plans[i].Relations, err = memsvc.RelateObservation(ctx, s.learningClient(), s.learningModel(), o, comparisonTime, plans[i].Candidates)
 		if err != nil {
 			return nil, err
 		}

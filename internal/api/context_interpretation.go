@@ -273,7 +273,7 @@ func (s *Server) interpretResponseContext(ctx context.Context, packet *prompts.C
 	var references []string
 	input, _ := json.Marshal(dialogue)
 	bounded, cancel := context.WithTimeout(ctx, 4*time.Second)
-	response, err := s.llm.Generate(bounded, llm.GenerateRequest{Model: s.cfg.OpenAI.ChatModel, Messages: []llm.Message{{Role: "system", Content: contextInterpretationPrompt}, {Role: "user", Content: string(input)}}})
+	response, err := s.learningClient().Generate(bounded, llm.GenerateRequest{Model: s.learningModel(), Messages: []llm.Message{{Role: "system", Content: contextInterpretationPrompt}, {Role: "user", Content: string(input)}}})
 	cancel()
 	if err == nil {
 		if p, source, parseErr := parseContextInterpretation(response.OutputText, dialogue); parseErr == nil {
@@ -354,7 +354,7 @@ func (s *Server) selectContextEvidence(ctx context.Context, packet *prompts.Cont
 	input, _ := json.Marshal(map[string]any{"query": packet.Query, "goal": packet.Goal, "people": packet.People, "topics": packet.Topics, "memories": memories})
 	bounded, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	response, err := s.llm.Generate(bounded, llm.GenerateRequest{Model: s.cfg.OpenAI.ChatModel, Messages: []llm.Message{{Role: "system", Content: contextEvidencePrompt}, {Role: "user", Content: string(input)}}})
+	response, err := s.learningClient().Generate(bounded, llm.GenerateRequest{Model: s.learningModel(), Messages: []llm.Message{{Role: "system", Content: contextEvidencePrompt}, {Role: "user", Content: string(input)}}})
 	var selection struct {
 		Evidence []struct {
 			ID     string `json:"id"`

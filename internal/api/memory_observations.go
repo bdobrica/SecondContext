@@ -22,6 +22,7 @@ func (s *Server) observations(ctx context.Context, user, query string, limit, of
  WHERE m.user_id=$1 AND m.capture_id IS NOT NULL
  AND (c.status<>'suppressed' OR m.metadata ? 'corrected_at')
  AND ($2='' OR m.id::text=$2 OR strpos(lower(m.summary),lower($2))>0
+      OR strpos(lower(COALESCE(m.metadata->>'definition','')),lower($2))>0
       OR strpos(lower(array_to_string(m.people,' ')),lower($2))>0
       OR strpos(lower(array_to_string(m.topics,' ')),lower($2))>0)
  AND NOT EXISTS(SELECT 1 FROM sessions s JOIN context_session_fences f ON f.user_id=s.user_id AND f.session_external_id=s.external_id WHERE s.id=m.session_id)

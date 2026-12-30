@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bdobrica/SecondContext/internal/canonicaljson"
+	"github.com/bdobrica/SecondContext/internal/config"
 	"github.com/bdobrica/SecondContext/internal/db"
 	"github.com/bdobrica/SecondContext/internal/llm"
 	memsvc "github.com/bdobrica/SecondContext/internal/memory"
@@ -83,7 +84,7 @@ func memoryQdrantPayload(record models.MemoryItem) map[string]any {
 	if record.ExpiresAt != nil {
 		expiresAt = record.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"memory_id":     record.ID,
 		"user_id":       record.UserID,
 		"summary":       record.Summary,
@@ -96,6 +97,21 @@ func memoryQdrantPayload(record models.MemoryItem) map[string]any {
 		"confidence":    record.Confidence,
 		"expires_at":    expiresAt,
 	}
+	if len(record.Metadata) > 0 {
+		var meta struct {
+			Definition string         `json:"definition"`
+			Data       map[string]any `json:"data"`
+		}
+		if json.Unmarshal(record.Metadata, &meta) == nil {
+			if strings.TrimSpace(meta.Definition) != "" {
+				payload["definition"] = strings.TrimSpace(meta.Definition)
+			}
+			if len(meta.Data) > 0 {
+				payload["data"] = meta.Data
+			}
+		}
+	}
+	return payload
 }
 
 func skippedObservationIndices(sourceMetadata []byte) map[int]bool {
@@ -117,7 +133,7 @@ func skippedObservationIndices(sourceMetadata []byte) map[int]bool {
 
 func (s *Server) enqueueLearning(r *http.Request, request createResponseRequest, messages []llm.Message, sessionExternal, turn string) string {
 	subject := authenticatedSubject(r.Context())
-	if subject == "" || s.dbPool == nil {
+	if subject == "" || s.dbPool == nil || s.cfg.Learning.EffectiveMode() == config.LearningModeDisabled {
 		return "disabled"
 	}
 	// The answer is already generated. A disconnected caller must not cancel the
@@ -132,12 +148,16 @@ func (s *Server) enqueueLearning(r *http.Request, request createResponseRequest,
 	var enabled bool
 	err := conn.QueryRow(ctx, `SELECT u.id::text,l.enabled FROM users u JOIN learning_settings l ON l.user_id=u.id WHERE u.external_id=$1`, subject).Scan(&user, &enabled)
 	temporary := request.TemporaryChat || boolFromMap(request.Metadata, "temporary_chat")
-	if errors.Is(err, pgx.ErrNoRows) && temporary {
+	gatewayDefaultEnabled := s.cfg.Learning.EffectiveMode() == config.LearningModeEnabled
+	if errors.Is(err, pgx.ErrNoRows) && (temporary || gatewayDefaultEnabled) {
 		// An explicit temporary request must not become learnable merely because
 		// the account first enables learning later and resends this transcript.
+		// When LEARNING_MODE=enabled, new subjects default to enabled=true while
+		// still respecting explicit per-subject pauses and temporary_chat.
 		err = conn.QueryRow(ctx, `INSERT INTO users(external_id,display_name) VALUES($1,$1) ON CONFLICT(external_id) DO UPDATE SET external_id=EXCLUDED.external_id RETURNING id::text`, subject).Scan(&user)
 		if err == nil {
-			_, err = conn.Exec(ctx, `INSERT INTO learning_settings(user_id,enabled) VALUES($1,false) ON CONFLICT DO NOTHING`, user)
+			_, err = conn.Exec(ctx, `INSERT INTO learning_settings(user_id,enabled) VALUES($1,$2) ON CONFLICT DO NOTHING`, user, gatewayDefaultEnabled)
+			enabled = gatewayDefaultEnabled
 		}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -215,7 +235,7 @@ const learningMaxConcurrency = 4
 // RunLearning is the restart-safe background consumer. Production owns its
 // lifecycle; tests may call processLearningCapture directly without goroutines.
 func (s *Server) RunLearning(ctx context.Context) {
-	if s.dbPool == nil {
+	if s.dbPool == nil || s.cfg.Learning.EffectiveMode() == config.LearningModeDisabled {
 		return
 	}
 	workers := learningMaxConcurrency
@@ -331,6 +351,9 @@ func loadLearningCapture(ctx context.Context, conn *pgx.Conn, id string) (learni
 }
 
 func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr error) {
+	if s.cfg.Learning.EffectiveMode() == config.LearningModeDisabled {
+		return nil
+	}
 	releaseSlot, err := s.acquireSubjectLockSlot(ctx)
 	if err != nil {
 		return err
@@ -383,9 +406,9 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 	} else if c.Kind == "meeting_note" {
 		var meta map[string]any
 		_ = json.Unmarshal(c.SourceMetadata, &meta)
-		observations, err = memsvc.ExtractMeetingObservations(ctx, s.llm, s.cfg.OpenAI.ChatModel, c.Text, stringFromMap(meta, "title"), stringFromMap(meta, "meeting_date"), c.Observed)
+		observations, err = memsvc.ExtractMeetingObservations(ctx, s.learningClient(), s.learningModel(), c.Text, stringFromMap(meta, "title"), stringFromMap(meta, "meeting_date"), c.Observed)
 	} else {
-		observations, err = memsvc.ExtractObservations(ctx, s.llm, s.cfg.OpenAI.ChatModel, c.Text, c.Observed)
+		observations, err = memsvc.ExtractObservationsWithExamples(ctx, s.learningClient(), s.learningModel(), c.Text, c.Observed, s.cfg.Learning.Examples)
 	}
 	if err != nil {
 		return err
@@ -419,7 +442,8 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 		if skipped[i] {
 			continue
 		}
-		embedded, e := s.llm.Embed(ctx, llm.EmbedRequest{Model: s.cfg.OpenAI.EmbeddingModel, Input: o.Summary})
+		embedInput := memsvc.ObservationEmbeddingText(o)
+		embedded, e := s.llm.Embed(ctx, llm.EmbedRequest{Model: s.cfg.OpenAI.EmbeddingModel, Input: embedInput})
 		if e != nil {
 			return e
 		}
@@ -466,6 +490,12 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 			continue
 		}
 		metadataMap := map[string]any{"capture_id": id, "observation_index": i, "source_reference": "capture:" + id, "speaker": "user", "observed_at": c.Observed.UTC().Format(time.RFC3339Nano), "evidence": o.Evidence, "source_quote": o.Quote, "time_scope": o.TimeScope}
+		if strings.TrimSpace(o.Definition) != "" {
+			metadataMap["definition"] = strings.TrimSpace(o.Definition)
+		}
+		if len(o.Data) > 0 {
+			metadataMap["data"] = o.Data
+		}
 		if c.Kind == "meeting_note" {
 			var meta map[string]any
 			_ = json.Unmarshal(c.SourceMetadata, &meta)
@@ -497,7 +527,7 @@ func (s *Server) processLearningCapture(ctx context.Context, id string) (workErr
 		if state.QdrantStatus == "completed" {
 			continue
 		}
-		if err = index.UpsertPoint(ctx, s.cfg.Qdrant.Collection, qdrant.Point{ID: record.ID, DenseVector: vectors[i], SparseVector: retrieval.BuildSparseVector(record.Summary), Payload: memoryQdrantPayload(record)}); err != nil {
+		if err = index.UpsertPoint(ctx, s.cfg.Qdrant.Collection, qdrant.Point{ID: record.ID, DenseVector: vectors[i], SparseVector: retrieval.BuildSparseVector(memsvc.ObservationEmbeddingText(o)), Payload: memoryQdrantPayload(record)}); err != nil {
 			return err
 		}
 		if err = repo.UpdateQdrantPointID(ctx, record.ID, record.ID); err != nil {
@@ -565,6 +595,10 @@ func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 			s.learningError(w, r, 400, "invalid_learning_setting", "enabled boolean field is required")
 			return
 		}
+		if *body.Enabled && s.cfg.Learning.EffectiveMode() == config.LearningModeDisabled {
+			s.learningError(w, r, 409, "learning_disabled_by_gateway", "conversational learning is disabled by gateway configuration")
+			return
+		}
 		err = s.setLearning(r.Context(), user.ID, *body.Enabled)
 		if err != nil {
 			s.writeMemoryError(w, r, err)
@@ -572,10 +606,16 @@ func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var enabled bool
+	gatewayMode := s.cfg.Learning.EffectiveMode()
 	err = s.dbPool.QueryRow(r.Context(), "SELECT enabled FROM learning_settings WHERE user_id=$1", user.ID).Scan(&enabled)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		enabled = gatewayMode == config.LearningModeEnabled
+	} else if err != nil {
 		s.writeMemoryError(w, r, err)
 		return
+	}
+	if gatewayMode == config.LearningModeDisabled {
+		enabled = false
 	}
 	rows, err := s.dbPool.Query(r.Context(), `SELECT c.id::text,
  CASE WHEN c.status IN ('pending','failed') AND t.state='abandoned' THEN 'suppressed'
@@ -603,7 +643,7 @@ func (s *Server) handleLearning(w http.ResponseWriter, r *http.Request) {
 		s.writeMemoryError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"enabled": enabled, "captures": captures, "recall": "Only completed captures are ready; pending work may be unavailable to immediate follow-ups."})
+	writeJSON(w, 200, map[string]any{"enabled": enabled, "gateway_mode": string(gatewayMode), "captures": captures, "recall": "Only completed captures are ready; pending work may be unavailable to immediate follow-ups."})
 }
 
 func (s *Server) handleLearningRetry(w http.ResponseWriter, r *http.Request) {

@@ -17,6 +17,7 @@ import (
 type Config struct {
 	Decisions DecisionsConfig
 	History   HistoryConfig
+	Learning  LearningConfig
 	App       AppConfig
 	Auth      AuthConfig
 	Dev       DevConfig
@@ -261,10 +262,23 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	openaiCfg := OpenAIConfig{
+		BaseURL:        getEnv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+		APIKey:         os.Getenv("OPENAI_API_KEY"),
+		ChatModel:      getEnv("OPENAI_CHAT_MODEL", "gpt-4.1-mini"),
+		EmbeddingModel: getEnv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+		RequestTimeout: requestTimeout,
+	}
+	learning, err := loadLearningConfig(openaiCfg)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Decisions: decisions,
 		Knowledge: knowledge,
 		History:   history,
+		Learning:  learning,
 		App: AppConfig{
 			Name:                  getEnv("APP_NAME", "second-context"),
 			Env:                   appEnv,
@@ -310,13 +324,7 @@ func Load() (Config, error) {
 			DenseVector:  getEnv("QDRANT_DENSE_VECTOR_NAME", "dense"),
 			SparseVector: getEnv("QDRANT_SPARSE_VECTOR_NAME", "sparse"),
 		},
-		OpenAI: OpenAIConfig{
-			BaseURL:        getEnv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-			APIKey:         os.Getenv("OPENAI_API_KEY"),
-			ChatModel:      getEnv("OPENAI_CHAT_MODEL", "gpt-4.1-mini"),
-			EmbeddingModel: getEnv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
-			RequestTimeout: requestTimeout,
-		},
+		OpenAI: openaiCfg,
 		Scoring: ScoringConfig{
 			RetrievalWeight:     retrievalWeight,
 			RecencyWeight:       recencyWeight,

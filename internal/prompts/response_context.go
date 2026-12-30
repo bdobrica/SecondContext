@@ -43,24 +43,26 @@ type ContextPacket struct {
 }
 
 type ContextMemory struct {
-	Speaker         string        `json:"speaker,omitempty"`
-	MeetingDate     string        `json:"meeting_date,omitempty"`
-	SourceTitle     string        `json:"source_title,omitempty"`
-	WorkingState    string        `json:"working_state,omitempty"`
-	Relations       []string      `json:"relations,omitempty"`
-	CorrectedAt     string        `json:"corrected_at,omitempty"`
-	ObservedAt      string        `json:"observed_at,omitempty"`
-	Evidence        string        `json:"evidence,omitempty"`
-	SourceReference string        `json:"source_reference,omitempty"`
-	TimeScope       string        `json:"time_scope,omitempty"`
-	ID              string        `json:"id"`
-	Rank            int           `json:"rank"`
-	Type            string        `json:"type"`
-	Summary         string        `json:"summary"`
-	People          []string      `json:"people,omitempty"`
-	Topics          []string      `json:"topics,omitempty"`
-	Confidence      float64       `json:"confidence"`
-	Scores          ContextScores `json:"scores"`
+	Definition      string         `json:"definition,omitempty"`
+	Data            map[string]any `json:"data,omitempty"`
+	Speaker         string         `json:"speaker,omitempty"`
+	MeetingDate     string         `json:"meeting_date,omitempty"`
+	SourceTitle     string         `json:"source_title,omitempty"`
+	WorkingState    string         `json:"working_state,omitempty"`
+	Relations       []string       `json:"relations,omitempty"`
+	CorrectedAt     string         `json:"corrected_at,omitempty"`
+	ObservedAt      string         `json:"observed_at,omitempty"`
+	Evidence        string         `json:"evidence,omitempty"`
+	SourceReference string         `json:"source_reference,omitempty"`
+	TimeScope       string         `json:"time_scope,omitempty"`
+	ID              string         `json:"id"`
+	Rank            int            `json:"rank"`
+	Type            string         `json:"type"`
+	Summary         string         `json:"summary"`
+	People          []string       `json:"people,omitempty"`
+	Topics          []string       `json:"topics,omitempty"`
+	Confidence      float64        `json:"confidence"`
+	Scores          ContextScores  `json:"scores"`
 }
 
 type ContextScores struct {
@@ -192,6 +194,14 @@ func buildMemorySection(packet *ContextPacket) string {
 			memory.Scores.Recency,
 			memory.Scores.GoalRelevance,
 		)
+		if memory.Definition != "" {
+			line += " | definition=" + sanitizePromptField(memory.Definition)
+		}
+		if len(memory.Data) > 0 {
+			if encoded, err := json.Marshal(memory.Data); err == nil {
+				line += " | data=" + sanitizePromptField(string(encoded))
+			}
+		}
 		if memory.ObservedAt != "" {
 			line += fmt.Sprintf(" | first_observed=%s | evidence=%s | source=%s | time_scope=%s",
 				sanitizePromptField(memory.ObservedAt),
